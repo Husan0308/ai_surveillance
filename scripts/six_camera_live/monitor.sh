@@ -53,9 +53,14 @@ case "${1:-}" in
     # Local six-camera view candidate filters the known empty-floor/sofa false
     # person boxes before NvDCF. Detector model/config and accepted assets are
     # unchanged. Fail closed if this locally staged, hash-pinned viewer is absent.
-    monitor_viewer="$monitor_root/.runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app"
-    if ! printf '%s  %s\n' \
-      'a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6' \
+    release_values="$("$monitor_python" -m services.gpu.runtime.release_manifest --shell-values)"
+    mapfile -t release < <(printf '%s\n' "$release_values")
+    if (( ${#release[@]} != 5 )); then
+      echo 'START BLOCKED: invalid runtime manifest.' >&2
+      exit 2
+    fi
+    monitor_viewer="${release[0]}"
+    if ! printf '%s  %s\n' "${release[1]}" \
       "$monitor_viewer" | sha256sum --check --status; then
       echo 'START BLOCKED: staged person-filter viewer is missing or changed; restore the pinned local candidate.' >&2
       exit 2
@@ -85,9 +90,10 @@ case "${1:-}" in
     export SIX_LIVE_SUPPRESS_SHUTDOWN_PAUSE=1
     exec "$monitor_python" -m services.gpu.runtime.live_launcher \
       --run --monitor --authorize-physical-rtsp --network bridge \
-      --infer-config "$monitor_root/.runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt" \
-      --models-root "$monitor_root/.runtime/six-source-recorded-validation-20261024-r1" \
-      --expected-engine-sha256 '3b75d51182b9f4679c328ac339e5d063dde681874f83e388792a933f34e9e3d2' \
+      --infer-config "${release[2]}" \
+      --models-root "${release[4]}" \
+      --expected-engine-sha256 "${release[3]}" \
+      --expected-viewer-sha256 "${release[1]}" \
       --mosaic-preview --mosaic-viewer-binary "$monitor_viewer" \
       --publish-ml-telemetry \
       "${fullscreen_args[@]}" "${duration_args[@]}"

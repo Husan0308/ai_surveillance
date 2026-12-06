@@ -72,7 +72,7 @@ def test_gpu_live_launcher_keeps_runtime_approval_checks():
     source = (ROOT / "services/gpu/runtime/live_launcher.py").read_text()
     for needle in (
         "args.authorize_physical_rtsp",
-"args.expected_engine_sha256",
+        "args.expected_engine_sha256",
         "checked_network(",
         "display_preflight()",
         "nvr_sessions_preflight(",

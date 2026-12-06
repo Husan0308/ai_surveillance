@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import atexit
 import copy
 import hashlib
 import json
@@ -8,8 +7,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import TextIO
-
+from typing 
 from PySide6.QtCore import QSize, Qt, Signal, QSocketNotifier, QTimer, QRectF, Slot
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import QDialog, QFrame, QGridLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
@@ -26,148 +24,14 @@ from services.camera_v11.mosaic_preview_ipc_v1 import (
     wall_feature_enabled,
 )
 from services.camera_v11.ui_preview_ipc_v1 import PreviewFrameNotifyReceiver, PreviewFrameReader
-
-
-_TIMING_HANDLES: dict[Path, TextIO] = {}
-_TIMING_PENDING_ROWS = 0
-_TIMING_FLUSH_ROWS = 12
-_PREVIEW_TIMING_SAMPLE_LIMIT = 240  # 2 Hz/card for a maximum 120-second run.
-# Long-run summaries are intentionally periodic rather than per-paint.  The
-# detailed timing sample limit above remains bounded, while these summaries
-# keep a 13-hour diagnostic comfortably below the report budget.
-PRESENTATION_SUMMARY_INTERVAL_NS = 60_000_000_000
-
-
-class PaintTelemetryAccumulator:
-    """Bounded per-card paint acknowledgments for long-running diagnostics."""
-    def __init__(self, camera_id: str, source_id: int) -> None:
-        self.camera_id = camera_id
-        self.source_id = int(source_id)
-        self.last_sequence = 0
-        self.last_paint_monotonic_ns = 0
-        self.last_progress_monotonic_ns = 0
-        self.new_painted_frames = 0
-        self.duplicate_paints = 0
-        self.out_of_order = 0
-        self.max_paint_gap_ns = 0
-        self.stale_intervals = 0
-        self.stale_started_ns = 0
-        self.max_stale_duration_ns = 0
-
-    def observe_paint(self, sequence: int, now_ns: int) -> None:
-        sequence, now_ns = int(sequence), int(now_ns)
-        if self.last_paint_monotonic_ns:
-            self.max_paint_gap_ns = max(self.max_paint_gap_ns,
-                                        now_ns - self.last_paint_monotonic_ns)
-        self.last_paint_monotonic_ns = now_ns
-        if sequence <= self.last_sequence:
-            self.duplicate_paints += 1
-            if sequence < self.last_sequence:
-                self.out_of_order += 1
-            return
-        self.last_sequence = sequence
-        self.last_progress_monotonic_ns = now_ns
-        self.new_painted_frames += 1
-
-    def observe_state(self, state: str, now_ns: int) -> None:
-        now_ns = int(now_ns)
-        if state == "stale" and not self.stale_started_ns:
-            self.stale_started_ns = now_ns
-            self.stale_intervals += 1
-        elif state == "fresh" and self.stale_started_ns:
-            self.max_stale_duration_ns = max(
-                self.max_stale_duration_ns, now_ns - self.stale_started_ns)
-            self.stale_started_ns = 0
-
-    def snapshot(self, now_ns: int) -> dict:
-        now_ns = int(now_ns)
-        stale_age = now_ns - self.stale_started_ns if self.stale_started_ns else 0
-        return {
-            "type": "qt_card_presentation_summary",
-            "camera_id": self.camera_id,
-            "expected_source_id": self.source_id,
-            "ipc_identity_scope": "composite_mosaic_v4",
-            "sequence_scope": "shared_composite_ipc_sequence",
-            "paint_scope": "qt_tile_widget_paint",
-            "per_camera_source_freshness": "NOT_OBSERVED_MOSAIC_V4",
-            "source_frame_identity": "NOT_OBSERVED_MOSAIC_V4",
-            "source_frame_identity_reason": "tiler cache may reuse a prior source frame within a newer composite",
-            "latest_painted_sequence": self.last_sequence,
-            "latest_paint_monotonic_ns": self.last_paint_monotonic_ns,
-            "latest_progress_monotonic_ns": self.last_progress_monotonic_ns,
-            "new_painted_frames": self.new_painted_frames,
-            "duplicate_paints": self.duplicate_paints,
-            "out_of_order_sequences": self.out_of_order,
-            "max_paint_gap_ns": self.max_paint_gap_ns,
-            "stale_intervals": self.stale_intervals,
-            "current_stale_age_ns": stale_age,
-            "max_stale_duration_ns": self.max_stale_duration_ns,
-            "clock_domain": "CLOCK_MONOTONIC",
-        }
-
-
-def _time_namespace_inode() -> int | None:
-    try:
-        return os.stat("/proc/self/ns/time").st_ino
-    except OSError:
-        return None
-
-
-_TIME_NAMESPACE_INODE = _time_namespace_inode()
-
-
-def _flush_timing_handles() -> None:
-    global _TIMING_PENDING_ROWS
-    for handle in tuple(_TIMING_HANDLES.values()):
-        try:
-            handle.flush()
-            handle.close()
-        except OSError:
-            pass
-    _TIMING_HANDLES.clear()
-    _TIMING_PENDING_ROWS = 0
-
-
-atexit.register(_flush_timing_handles)
-
-
-def _write_timing_row(output: Path, row: dict) -> None:
-    """Append diagnostic telemetry without opening the file on every paint."""
-    global _TIMING_PENDING_ROWS
-    try:
-        handle = _TIMING_HANDLES.get(output)
-        if handle is None or handle.closed:
-            output.parent.mkdir(parents=True, exist_ok=True)
-            # The parent is a private per-run directory; mode 0600 keeps the
-            # timing record private even when the caller has a permissive umask.
-            fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_APPEND |
-                         getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            os.fchmod(fd, 0o600)
-            handle = os.fdopen(fd, "a", encoding="utf-8", buffering=16 * 1024)
-            _TIMING_HANDLES[output] = handle
-        handle.write(json.dumps(row, separators=(",", ":")) + "\n")
-        _TIMING_PENDING_ROWS += 1
-        # The long-run soak consumes these summaries while the GUI is alive.
-        # Flush summary rows at their cadence so a 60 s UI record interval does
-        # not become a 120 s visibility interval due to the batch flush count.
-        summary = row.get("type") in {
-            "qt_card_presentation_summary", "qt_ui_heartbeat",
-        }
-        if summary or _TIMING_PENDING_ROWS >= _TIMING_FLUSH_ROWS:
-            # At the configured sample rate this flush is about once per
-            # second, including failure cases where the UI receives SIGTERM.
-            for open_handle in tuple(_TIMING_HANDLES.values()):
-                open_handle.flush()
-            _TIMING_PENDING_ROWS = 0
-    except OSError:
-        # Timing telemetry is diagnostic-only and must never disrupt UI.
-        pass
-
-
-VERIFIED_LIVE_SOURCE_DIMENSIONS = {
-    "CAM01": (2560, 1440),
-    "CAM04": (3200, 1800),
-}
+from services.frontend.app.overlay import (
+    VERIFIED_LIVE_SOURCE_DIMENSIONS, source_overlay_dimensions, scale_overlay_bbox,
+    bbox_coordinate_dimensions, snapshot_bbox_coordinate_dimensions, snapshot_bbox_rows,
+)
+from services.frontend.app.presentation_metrics import (
+    PaintTelemetryAccumulator, _flush_timing_handles, _write_timing_row,
+    _TIME_NAMESPACE_INODE, _PREVIEW_TIMING_SAMPLE_LIMIT, PRESENTATION_SUMMARY_INTERVAL_NS,
+)
 
 
 def _preview_path(camera_id: str) -> str:
@@ -313,128 +177,6 @@ class _FullscreenVideoLabel(QLabel):
         elapsed_ns = (records[-1]["presented_monotonic_ns"]
                       - records[0]["presented_monotonic_ns"])
         return 0.0 if elapsed_ns <= 0 else (len(records) - 1) * 1e9 / elapsed_ns
-
-
-def source_overlay_dimensions(camera_id: str, source_mode: str = "live",
-                             frame_snapshot: dict | None = None) -> tuple[int, int]:
-    """Return the pixel coordinate space used by native tracker boxes for this source.
-
-    Offline files use a 1920x1080 coordinate canvas by default. Live cameras
-    may negotiate different native dimensions. Prefer dimensions carried with
-    the exact image/tracker snapshot; the static per-camera map is only a
-    fallback for older feeds that lack source geometry.
-    """
-    if source_mode == "live" and isinstance(frame_snapshot, dict):
-        try:
-            if frame_snapshot.get("camera_id") == camera_id:
-                width = int(frame_snapshot.get("source_frame_width", 0))
-                height = int(frame_snapshot.get("source_frame_height", 0))
-                if width > 0 and height > 0:
-                    return width, height
-        except (TypeError, ValueError):
-            pass
-    key = camera_id.upper().replace("-", "")
-    default_width = os.getenv("CAMERA_OVERLAY_WIDTH", "1920")
-    default_height = os.getenv("CAMERA_OVERLAY_HEIGHT", "1080")
-    if source_mode != "live":
-        return max(1, int(default_width)), max(1, int(default_height))
-    verified_width, verified_height = VERIFIED_LIVE_SOURCE_DIMENSIONS.get(key, (int(default_width), int(default_height)))
-    width = os.getenv(f"CAMERA_OVERLAY_WIDTH_{key}", verified_width)
-    height = os.getenv(f"CAMERA_OVERLAY_HEIGHT_{key}", verified_height)
-    return max(1, int(width)), max(1, int(height))
-
-
-def scale_overlay_bbox(
-    bbox: list[float] | tuple[float, ...],
-    image_width: int,
-    image_height: int,
-    source_width: int,
-    source_height: int,
-) -> tuple[int, int, int, int]:
-    """Scale a source-space bbox into the displayed frame's pixel space."""
-    left, top, right, bottom = (float(value) for value in bbox[:4])
-    sx = image_width / max(1, source_width)
-    sy = image_height / max(1, source_height)
-    return int(left * sx), int(top * sy), int(right * sx), int(bottom * sy)
-
-
-def bbox_coordinate_dimensions(
-    row: dict, fallback: tuple[int, int] | None = None,
-) -> tuple[int, int] | None:
-    """Return the bbox's declared pixel space, never guessing pipeline space.
-
-    A DeepStream pipeline-space rectangle is measured on the nvstreammux
-    canvas. Its decoded source dimensions are descriptive metadata only and
-    must never be used to scale that rectangle. If a pipeline-space record is
-    incomplete or internally inconsistent, return None so the caller can
-    fail closed instead of painting a displaced box.
-    """
-    try:
-        coordinate_space = row.get("bbox_coordinate_space")
-        bbox_width = int(row.get("bbox_coordinate_width") or 0)
-        bbox_height = int(row.get("bbox_coordinate_height") or 0)
-        pipeline_width = int(row.get("pipeline_width") or 0)
-        pipeline_height = int(row.get("pipeline_height") or 0)
-        if coordinate_space == "pipeline":
-            width = bbox_width or pipeline_width
-            height = bbox_height or pipeline_height
-            if width <= 0 or height <= 0:
-                return None
-            if ((pipeline_width > 0 and width != pipeline_width)
-                    or (pipeline_height > 0 and height != pipeline_height)):
-                return None
-            return width, height
-
-        if coordinate_space == "source":
-            width = bbox_width or int(row.get("source_frame_width") or 0)
-            height = bbox_height or int(row.get("source_frame_height") or 0)
-        else:
-            width = bbox_width or pipeline_width or int(row.get("source_frame_width") or 0)
-            height = bbox_height or pipeline_height or int(row.get("source_frame_height") or 0)
-    except (TypeError, ValueError):
-        return None
-    if width > 0 and height > 0:
-        return width, height
-    if fallback is not None and fallback[0] > 0 and fallback[1] > 0:
-        return fallback
-    return None
-
-
-def snapshot_bbox_coordinate_dimensions(
-    snapshot: dict, fallback: tuple[int, int] | None = None,
-) -> tuple[int, int] | None:
-    """Validate the frame-level bbox contract before joining UI objects."""
-    dimensions = bbox_coordinate_dimensions(snapshot, fallback)
-    if snapshot.get("bbox_coordinate_space") == "pipeline":
-        try:
-            pipeline_dimensions = (int(snapshot["pipeline_width"]),
-                                  int(snapshot["pipeline_height"]))
-        except (KeyError, TypeError, ValueError):
-            return None
-        if dimensions is None or dimensions != pipeline_dimensions:
-            return None
-    return dimensions
-
-
-def snapshot_bbox_rows(
-    snapshot: dict, key: str, dimensions: tuple[int, int] | None,
-) -> list[dict]:
-    """Return only rows whose bbox space agrees with the frame contract."""
-    if dimensions is None:
-        return []
-    rows = snapshot.get(key, [])
-    if not isinstance(rows, list):
-        return []
-    clean: list[dict] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        row_dimensions = bbox_coordinate_dimensions(row, dimensions)
-        if row_dimensions != dimensions:
-            continue
-        clean.append(row | {"bbox_coordinate_width": dimensions[0],
-                            "bbox_coordinate_height": dimensions[1]})
-    return clean
 
 
 class CameraTile(QFrame):

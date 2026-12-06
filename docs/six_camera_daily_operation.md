@@ -37,7 +37,7 @@ progress stops monitoring. No automatic restart or login/boot service is install
 Keep these existing production inputs in place:
 
 - `.runtime/full-stack-venv/` (supported PySide6 environment)
-- `.runtime/deepstream-rtsp-pause-suppression-reporting-20261030-r1/sources/apps/sample_apps/deepstream-app/deepstream-app` (promoted viewer, SHA256 `2602a28a191e3b8671e5e9e4d4fda1fc98d428b70b2d4235bfea8684c269483e`)
+- `.runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app` (staged person-filter viewer, SHA256 `a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6`)
 - `.runtime/six-source-recorded-validation-20261024-r1/` (model/engine/labels)
 - `.runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt` (model mount paths)
 - `config/cameras.yaml` and its existing protected credential source
@@ -49,7 +49,9 @@ Xauthority when available. It does not change X11 permissions or start API, ML,
 AMC, STT or other services. The main window's API/ML status headers can therefore
 remain unavailable independently of native detection/tracking video.
 
-The final production acceptance record is in
+The 2026-10-30 acceptance report covers the previous viewer, not the current staged candidate. The historical production acceptance record is in
 [deepstream91_production_acceptance_20261030.md](deepstream91_production_acceptance_20261030.md).
 Core camera operation is accepted from the bounded production smoke test. Visual
 evidence and overlay acceptance remain separately scoped as documented there.
+
+The daily release is described by `config/runtime-manifest.json`. Its `staged_unvalidated` status must not be promoted until current six-camera, tracking, overlay, reconnect and soak evidence is recorded. Fix7C is a separate historical validation profile.

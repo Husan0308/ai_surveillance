@@ -51,3 +51,7 @@ Historical reports, private review data, protected configuration, model files,
 and `.runtime` evidence are preserved separately and are not supported launch
 paths. See [`docs/cleanup_audit_20261110.md`](docs/cleanup_audit_20261110.md)
 for the retained dependency boundary and rollback record.
+
+## Cleanup v2 and test scope
+
+The current person-filter viewer is staged, not live-validated by this cleanup. See `config/runtime-manifest.json` and [cleanup v2](docs/PRODUCTION_CLEANUP_V2.md). Install portable offline test dependencies with `python -m pip install -r requirements-dev.txt`. Run `bash scripts/test_offline.sh` without cameras or GPU; physical acceptance is separate.

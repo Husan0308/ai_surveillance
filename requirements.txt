@@ -1,0 +1,7 @@
+# Portable host application dependencies; native DeepStream is not pip-installed.
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+httpx>=0.27,<1
+PyYAML>=6,<7
+python-dotenv>=1,<2
+PySide6>=6.7,<7

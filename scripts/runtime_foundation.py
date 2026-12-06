@@ -23,8 +23,7 @@ import sys
 GPU_MODULES = ("torch", "torchgen", "functorch", "torchvision", "torchvision.libs", "triton", "nvidia", "cuda")
 GPU_DISTRIBUTIONS = ("torch", "torchvision", "triton", "cuda-", "nvidia-")
 GPU_VERSIONS = {"torch": "2.13.0+cu126", "torchvision": "0.28.0+cu126", "triton": "3.7.1"}
-RUNTIME_MODULES = ("fastapi", "httpx", "uvicorn", "numpy", "yaml", "dotenv", "gi", "PySide6",
-                   "torch", "torchvision")
+RUNTIME_MODULES = ("fastapi", "httpx", "uvicorn", "yaml", "dotenv", "gi", "PySide6")
 
 
 def sha(path: Path) -> str:
@@ -89,7 +88,9 @@ def check(root: Path) -> dict:
             modules[name] = {"path": str(origin), "version": str(getattr(module, "__version__", "unknown"))}
         except Exception as exc:
             errors.append(f"{name}: {exc}")
-    for name, expected in {**pins(root), **GPU_VERSIONS}.items():
+    # Python inference is retired; native DeepStream owns CUDA/TensorRT.
+    # Existing explicitly declared provider links are checked, not required.
+    for name, expected in pins(root).items():
         try:
             distribution = metadata.distribution(name)
             actual = distribution.version
@@ -179,8 +180,7 @@ def setup(root: Path, gpu_site: Path | None) -> Path:
             raise ValueError("existing runtime must be Python 3.12 with system-site-packages; not replaced")
         if gpu_site:
             bridge_gpu(prefix, gpu_site)
-        elif not (prefix / "platform-libs.json").is_file():
-            raise ValueError("first setup requires --gpu-site pointing to the existing non-Trash GPU Python libraries")
+        # No GPU Python provider is required for the native DeepStream path.
         # Only repair missing/drifted local pins; never reinstall an already
         # satisfied runtime. Complete closure and --no-deps forbid NVIDIA pulls.
         local = prefix / "lib/python3.12/site-packages"

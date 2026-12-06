@@ -26,11 +26,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from services.gpu.runtime.release_manifest import load_manifest
+
+RELEASE = load_manifest(ROOT)
 RUNTIME = ROOT / '.runtime/six-camera-soak'
 MONITOR = ROOT / 'scripts/six_camera_live/monitor.sh'
-VIEWER = ROOT / '.runtime/deepstream-rtsp-pause-suppression-reporting-20261030-r1/sources/apps/sample_apps/deepstream-app/deepstream-app'
-MONITOR_HASH = 'fab0c7339ae627cd84cc6aa1b44e0b8919661767d04cfb72d5eafa2d551f0585'
-VIEWER_HASH = '2602a28a191e3b8671e5e9e4d4fda1fc98d428b70b2d4235bfea8684c269483e'
+VIEWER = ROOT / RELEASE['viewer']
+MONITOR_HASH = RELEASE['monitor_sha256']
+VIEWER_HASH = RELEASE['viewer_sha256']
 PARITY_LAUNCHER = ROOT / '.runtime/deepstream-fix6-upstream-20261031/host/services/gpu/runtime/live_launcher.py'
 PARITY_VIEWER = ROOT / '.runtime/deepstream-fix7c-live-20261101/deepstream-app'
 PARITY_LAUNCHER_HASH = 'd2ddca7a892c93d69eab53740fdac5ae1334d880f939776a8d26a07dd85bc626'
