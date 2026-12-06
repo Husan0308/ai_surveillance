@@ -20,7 +20,7 @@ def test_deployment_defaults_and_derived_overrides(monkeypatch):
                 "FRONTEND_API_BASE_URL", "SURVEILLANCE_API_TOKEN"):
         monkeypatch.delenv(key, raising=False)
     config = load_deployment()
-    assert (config.api_port, config.ml_port) == (8100, 8101)
+    assert (config.api_port, config.ml_port) == (8100, 8001)
     assert config.api_host == config.ml_host == "127.0.0.1"
     monkeypatch.setenv("API_PORT", "18100")
     monkeypatch.setenv("ML_PORT", "18101")

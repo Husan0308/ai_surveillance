@@ -61,7 +61,7 @@ def _credential(camera_id: str, suffix: str, global_name: str, row_value: str = 
 def load_settings(path: str | Path | None = None) -> CameraServiceSettings:
     config_path = Path(path or os.getenv("CAMERA_CONFIG", "config/cameras.yaml"))
     if not config_path.is_absolute():
-        config_path = Path.cwd() / config_path
+        config_path = ROOT / config_path
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
 
     cameras: list[CameraConfig] = []
@@ -70,9 +70,9 @@ def load_settings(path: str | Path | None = None) -> CameraServiceSettings:
         if not bool(row.get("enabled", True)):
             continue
         cid = str(row["id"]).strip()
-        uri = str(row.get("uri", "")).strip()
         if not cid or cid in seen:
             raise ValueError(f"invalid/duplicate camera id: {cid!r}")
+        uri = os.getenv(f"{cid.replace('-', '_')}_URI", str(row.get("uri", ""))).strip()
         if not uri.startswith("rtsp://"):
             raise ValueError(f"{cid}: source must be rtsp://")
         seen.add(cid)

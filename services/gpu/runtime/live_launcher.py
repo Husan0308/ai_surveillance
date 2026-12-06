@@ -1634,7 +1634,7 @@ def main(argv: list[str] | None = None) -> int:
     child_output_drained = pump is None
     mosaic_binary_sha256 = None
     try:
-        settings = load_settings(ROOT / "config/cameras.yaml")
+        settings = load_settings(Path(os.getenv("CAMERA_CONFIG", str(ROOT / "config/cameras.yaml"))))
         cameras = configured_cameras(settings)
         for cam in cameras:
             redactor.add_credentials(username=cam.username, password=cam.password, uri=cam.uri)
@@ -1648,8 +1648,8 @@ def main(argv: list[str] | None = None) -> int:
             if (not mosaic_binary.is_file() or not os.access(mosaic_binary, os.X_OK)
                     or not mosaic_binary.is_relative_to(runtime_root)):
                 raise ValueError("mosaic viewer binary must be executable and staged below .runtime")
-                with mosaic_binary.open("rb") as stream:
-                    mosaic_binary_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+            with mosaic_binary.open("rb") as stream:
+                mosaic_binary_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         platform = json.loads(PLATFORM.read_text(encoding="utf-8"))
         models = {key: path.name for key, path in model_files.items()}
         public = {

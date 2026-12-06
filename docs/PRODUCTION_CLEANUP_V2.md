@@ -1,0 +1,7 @@
+# Production cleanup v2
+
+Base: `6af7b79127a7310464435d80defb2e2fe559ddd4`. The source branch and main are preserved. This branch does not change the person detector, TensorRT engine, NvDCF profile, six-camera mapping, or native frame/PTS contract.
+
+Removed from the active tree: recorder state, accidental pager output, unrelated AMC temporary patch, historical MV3DT reports, entrance ReID review files, and old calibration data. The original commit remains a rollback reference; deleting paths in a new branch does **not** purge public Git history. Review sensitive historical content separately.
+
+Corrected viewer SHA reporting, descriptor cleanup on mmap failure, JSON error handling, URI/config overrides, health presentation, deployment ML default port (8001, matching existing service units), and the stale authorization test. No physical cameras or GPU were started. Host-specific runtime files remain required; offline checks do not prove live detection or tracking quality.

@@ -1,37 +1,36 @@
+# Python / local environments
 __pycache__/
 *.py[cod]
 *.so
-.venv/
-venv/
-.env
-.runtime/
-.idea/
-.vscode/
-*.log
-*.orig
-.DS_Store
-
-# Local Python environments
 .venv/
 .venv-*/
 venv/
 venv-*/
 
-# Runtime/cache
+# Private credentials, local site settings, runtime data
+.env
+.env.*
+!.env.example
+/config/cameras.local.yaml
 .runtime/
-__pycache__/
-*.pyc
-
-# Hardware-specific generated TensorRT artifacts. Keep these local: TensorRT
-# plan files are tied to the build/runtime/GPU compatibility contract and should
-# not be moved by `git stash -u` or committed accidentally.
 artifacts/
+/calibration_recordings/
+/experiments/
+/.tmp
+/.amc_sitecustomize_target.py
+
+# Hardware-specific generated model and TensorRT artifacts
 *.engine
 *.plan
-
-# Model weights/exports are reproducible local artifacts, never source files.
 *.pt
 *.onnx
-
-# Local camera recordings and review videos
 *.mp4
+
+# Editor and temporary files
+.idea/
+.vscode/
+*.log
+*.orig
+.DS_Store
+.pytest_cache/
+.coverage

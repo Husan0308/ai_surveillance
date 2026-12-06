@@ -301,17 +301,22 @@ class PreviewFrameReader:
             # DeepStream unlinks and recreates the preview on restart. The
             # old mmap remains readable but can only return a stale frame.
             self.close()
+        fd = None
         try:
             fd = os.open(self.path, os.O_RDONLY)
             size = os.fstat(fd).st_size
             if size < HEADER_SIZE_V1:
-                os.close(fd)
                 return False
             mm = mmap.mmap(fd, size, access=mmap.ACCESS_READ)
-        except (FileNotFoundError, OSError, ValueError):
+        except (OSError, ValueError):
             return False
-        self.fd, self.mm, self.size = fd, mm, size
-        return True
+        else:
+            self.fd, self.mm, self.size = fd, mm, size
+            fd = None  # ownership transferred to the reader
+            return True
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def read_latest(
         self,

@@ -53,7 +53,7 @@ def _is_loopback(host: str) -> bool:
 
 
 def load_deployment() -> Deployment:
-    api, ml = _port("API_PORT", 8100), _port("ML_PORT", 8101)
+    api, ml = _port("API_PORT", 8100), _port("ML_PORT", 8001)
     if api == ml:
         raise ValueError("API_PORT and ML_PORT must differ")
     api_host = os.getenv("API_HOST", "127.0.0.1").strip()

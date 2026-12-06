@@ -155,8 +155,10 @@ class MainWindow(QMainWindow):
         self.api_status.setText(f"API: {data.get('status', 'unknown')}")
 
     def _on_ml_health(self, data: dict) -> None:
-        status = data.get("status", "unknown")
-        self.ml_status.setText(f"ML: {status}")
+        process = data.get("process_status", data.get("status", "unknown"))
+        analytics = data.get("analytics_status", "unknown")
+        readiness = data.get("six_camera_readiness", "unknown")
+        self.ml_status.setText(f"ML: {process} | detection: {analytics} | cameras: {readiness}")
 
     def _on_request_failed(self, request_name: str, reason: str) -> None:
         if request_name == "api_health":

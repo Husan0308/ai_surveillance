@@ -32,7 +32,10 @@ class MLServiceClient:
         except (httpx.RequestError, httpx.HTTPStatusError) as exc:
             raise MLServiceUnavailable(str(exc)) from exc
 
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise MLServiceUnavailable("Invalid JSON in ML service response") from exc
         if not isinstance(payload, dict):
             raise MLServiceUnavailable(
                 f"Unexpected ML service response for {path}: expected JSON object"
