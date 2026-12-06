@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import atexit
+import copy
+import hashlib
 import json
 import os
 import sys
@@ -13,13 +15,109 @@ from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QPixmap,
 from PySide6.QtWidgets import QDialog, QFrame, QGridLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from services.camera_v11.tracked_object_ipc_v1 import FALLBACK_BBOX_SOURCES
+from services.camera_v11.mosaic_preview_ipc_v1 import (
+    LatestFrameMailbox,
+    MOSAIC_CAMERA_IDS,
+    MOSAIC_FULLSCREEN_PREVIEW_PATH,
+    MOSAIC_FULLSCREEN_REQUEST_PATH,
+    MOSAIC_PREVIEW_PATH,
+    MOSAIC_STALE_AFTER_SEC,
+    feature_enabled,
+    wall_feature_enabled,
+)
 from services.camera_v11.ui_preview_ipc_v1 import PreviewFrameNotifyReceiver, PreviewFrameReader
 
 
 _TIMING_HANDLES: dict[Path, TextIO] = {}
+_TIMING_PENDING_ROWS = 0
+_TIMING_FLUSH_ROWS = 12
+_PREVIEW_TIMING_SAMPLE_LIMIT = 240  # 2 Hz/card for a maximum 120-second run.
+# Long-run summaries are intentionally periodic rather than per-paint.  The
+# detailed timing sample limit above remains bounded, while these summaries
+# keep a 13-hour diagnostic comfortably below the report budget.
+PRESENTATION_SUMMARY_INTERVAL_NS = 60_000_000_000
+
+
+class PaintTelemetryAccumulator:
+    """Bounded per-card paint acknowledgments for long-running diagnostics."""
+    def __init__(self, camera_id: str, source_id: int) -> None:
+        self.camera_id = camera_id
+        self.source_id = int(source_id)
+        self.last_sequence = 0
+        self.last_paint_monotonic_ns = 0
+        self.last_progress_monotonic_ns = 0
+        self.new_painted_frames = 0
+        self.duplicate_paints = 0
+        self.out_of_order = 0
+        self.max_paint_gap_ns = 0
+        self.stale_intervals = 0
+        self.stale_started_ns = 0
+        self.max_stale_duration_ns = 0
+
+    def observe_paint(self, sequence: int, now_ns: int) -> None:
+        sequence, now_ns = int(sequence), int(now_ns)
+        if self.last_paint_monotonic_ns:
+            self.max_paint_gap_ns = max(self.max_paint_gap_ns,
+                                        now_ns - self.last_paint_monotonic_ns)
+        self.last_paint_monotonic_ns = now_ns
+        if sequence <= self.last_sequence:
+            self.duplicate_paints += 1
+            if sequence < self.last_sequence:
+                self.out_of_order += 1
+            return
+        self.last_sequence = sequence
+        self.last_progress_monotonic_ns = now_ns
+        self.new_painted_frames += 1
+
+    def observe_state(self, state: str, now_ns: int) -> None:
+        now_ns = int(now_ns)
+        if state == "stale" and not self.stale_started_ns:
+            self.stale_started_ns = now_ns
+            self.stale_intervals += 1
+        elif state == "fresh" and self.stale_started_ns:
+            self.max_stale_duration_ns = max(
+                self.max_stale_duration_ns, now_ns - self.stale_started_ns)
+            self.stale_started_ns = 0
+
+    def snapshot(self, now_ns: int) -> dict:
+        now_ns = int(now_ns)
+        stale_age = now_ns - self.stale_started_ns if self.stale_started_ns else 0
+        return {
+            "type": "qt_card_presentation_summary",
+            "camera_id": self.camera_id,
+            "expected_source_id": self.source_id,
+            "ipc_identity_scope": "composite_mosaic_v4",
+            "sequence_scope": "shared_composite_ipc_sequence",
+            "paint_scope": "qt_tile_widget_paint",
+            "per_camera_source_freshness": "NOT_OBSERVED_MOSAIC_V4",
+            "source_frame_identity": "NOT_OBSERVED_MOSAIC_V4",
+            "source_frame_identity_reason": "tiler cache may reuse a prior source frame within a newer composite",
+            "latest_painted_sequence": self.last_sequence,
+            "latest_paint_monotonic_ns": self.last_paint_monotonic_ns,
+            "latest_progress_monotonic_ns": self.last_progress_monotonic_ns,
+            "new_painted_frames": self.new_painted_frames,
+            "duplicate_paints": self.duplicate_paints,
+            "out_of_order_sequences": self.out_of_order,
+            "max_paint_gap_ns": self.max_paint_gap_ns,
+            "stale_intervals": self.stale_intervals,
+            "current_stale_age_ns": stale_age,
+            "max_stale_duration_ns": self.max_stale_duration_ns,
+            "clock_domain": "CLOCK_MONOTONIC",
+        }
+
+
+def _time_namespace_inode() -> int | None:
+    try:
+        return os.stat("/proc/self/ns/time").st_ino
+    except OSError:
+        return None
+
+
+_TIME_NAMESPACE_INODE = _time_namespace_inode()
 
 
 def _flush_timing_handles() -> None:
+    global _TIMING_PENDING_ROWS
     for handle in tuple(_TIMING_HANDLES.values()):
         try:
             handle.flush()
@@ -27,6 +125,7 @@ def _flush_timing_handles() -> None:
         except OSError:
             pass
     _TIMING_HANDLES.clear()
+    _TIMING_PENDING_ROWS = 0
 
 
 atexit.register(_flush_timing_handles)
@@ -34,15 +133,32 @@ atexit.register(_flush_timing_handles)
 
 def _write_timing_row(output: Path, row: dict) -> None:
     """Append diagnostic telemetry without opening the file on every paint."""
+    global _TIMING_PENDING_ROWS
     try:
         handle = _TIMING_HANDLES.get(output)
         if handle is None or handle.closed:
             output.parent.mkdir(parents=True, exist_ok=True)
-            # Buffered diagnostics keep per-frame file flushes off the Qt paint
-            # critical path. Normal process shutdown flushes all accepted rows.
-            handle = output.open("a", encoding="utf-8", buffering=1024 * 1024)
+            # The parent is a private per-run directory; mode 0600 keeps the
+            # timing record private even when the caller has a permissive umask.
+            fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_APPEND |
+                         getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            os.fchmod(fd, 0o600)
+            handle = os.fdopen(fd, "a", encoding="utf-8", buffering=16 * 1024)
             _TIMING_HANDLES[output] = handle
         handle.write(json.dumps(row, separators=(",", ":")) + "\n")
+        _TIMING_PENDING_ROWS += 1
+        # The long-run soak consumes these summaries while the GUI is alive.
+        # Flush summary rows at their cadence so a 60 s UI record interval does
+        # not become a 120 s visibility interval due to the batch flush count.
+        summary = row.get("type") in {
+            "qt_card_presentation_summary", "qt_ui_heartbeat",
+        }
+        if summary or _TIMING_PENDING_ROWS >= _TIMING_FLUSH_ROWS:
+            # At the configured sample rate this flush is about once per
+            # second, including failure cases where the UI receives SIGTERM.
+            for open_handle in tuple(_TIMING_HANDLES.values()):
+                open_handle.flush()
+            _TIMING_PENDING_ROWS = 0
     except OSError:
         # Timing telemetry is diagnostic-only and must never disrupt UI.
         pass
@@ -64,25 +180,146 @@ FULLSCREEN_PREVIEW_PATH = "/dev/shm/v11_ui_preview_fullscreen_v1.bin"
 FULLSCREEN_REQUEST_PATH = Path("/dev/shm/v11_ui_fullscreen_request_v1")
 
 
-def _set_fullscreen_preview_request(camera_id: str | None) -> None:
-    """Select at most one native high-resolution preview branch."""
+def _set_fullscreen_preview_request(camera_id: str | None,
+                                   path: Path = FULLSCREEN_REQUEST_PATH) -> bool:
+    """Atomically select at most one native high-resolution preview branch."""
     value = "" if camera_id is None else camera_id
-    temporary = FULLSCREEN_REQUEST_PATH.with_name(FULLSCREEN_REQUEST_PATH.name + f".tmp.{os.getpid()}")
+    path = Path(path)
+    temporary = path.with_name(path.name + f".tmp.{os.getpid()}")
     try:
-        temporary.write_text(value + "\n", encoding="ascii")
-        os.replace(temporary, FULLSCREEN_REQUEST_PATH)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC |
+                     os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            payload = (value + "\n").encode("ascii")
+            if os.write(fd, payload) != len(payload):
+                raise OSError("short write while selecting fullscreen preview")
+        finally:
+            os.close(fd)
+        os.replace(temporary, path)
+        return True
     except OSError:
         try:
             temporary.unlink()
         except OSError:
             pass
+        return False
 
 
-def overlay_source_dimensions(camera_id: str, source_mode: str = "live",
+class _FullscreenVideoLabel(QLabel):
+    """Acknowledge new frames only after QLabel has painted them on the GUI thread."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.pending_frame: dict | None = None
+        self.presented_history: list[dict] = []
+        self.presented_frame_count = 0
+        self.last_presented_sequence = 0
+        self.last_presented_monotonic_ns = 0
+
+    def reset_presentations(self) -> None:
+        self.pending_frame = None
+        self.presented_history.clear()
+        self.presented_frame_count = 0
+        self.last_presented_sequence = 0
+        self.last_presented_monotonic_ns = 0
+
+    def set_video_frame(self, pixmap: QPixmap, identity: dict) -> None:
+        # The diagnostic bundle must remain bound to this exact pixmap even if
+        # the latest-frame mailbox advances before Qt paints it.
+        self.pending_frame = (copy.deepcopy(identity) if "tracking_frame" in identity
+                              else dict(identity))
+        self.setPixmap(pixmap)
+        if self.isVisible():
+            self.repaint()
+        else:
+            self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        identity = self.pending_frame
+        if (identity is None or self.pixmap() is None
+                or self.pixmap().isNull()):
+            return
+        sequence = int(identity.get("sequence", 0))
+        if sequence <= self.last_presented_sequence:
+            return
+        now_ns = time.monotonic_ns()
+        presented_sequence = self.presented_frame_count + 1
+        record = {
+            **identity,
+            "paint_ack": True,
+            "presented_sequence": presented_sequence,
+            "presented_monotonic_ns": now_ns,
+            "widget_width": int(self.width()),
+            "widget_height": int(self.height()),
+            "visual_fingerprint": self._visual_fingerprint(self.pixmap()),
+        }
+        tracking_frame = record.get("tracking_frame")
+        if isinstance(tracking_frame, dict):
+            tracking_frame = dict(tracking_frame)
+            tracking_frame.update({
+                "paint_ack": True,
+                "presented_sequence": presented_sequence,
+                "presented_monotonic_ns": now_ns,
+                "qt_painted_visual_fingerprint": record["visual_fingerprint"],
+                "widget_width": record["widget_width"],
+                "widget_height": record["widget_height"],
+                "painted_frame_identity": {
+                    "camera_id": identity.get("camera_id"),
+                    "source_id": identity.get("source_id"),
+                    "ipc_sequence": identity.get("sequence"),
+                    "frame_num": identity.get("frame_num"),
+                    "source_frame_num": identity.get("source_frame_num"),
+                    "pts_ns": identity.get("pts_ns"),
+                    "source_frame_sequence": identity.get("source_frame_sequence"),
+                    "selection_generation": identity.get("selection_generation"),
+                    "source_generation_valid": identity.get("source_generation_valid"),
+                    "source_generation": identity.get("source_generation"),
+                    "source_generation_status": identity.get("source_generation_status"),
+                    "source_identity_stage": identity.get("source_identity_stage"),
+                    "identity_correlation": identity.get("identity_correlation"),
+                },
+            })
+            record["tracking_frame"] = tracking_frame
+        self.last_presented_sequence = sequence
+        self.last_presented_monotonic_ns = now_ns
+        self.presented_frame_count += 1
+        self.presented_history.append(record)
+        if len(self.presented_history) > 240:
+            del self.presented_history[:-240]
+
+    @staticmethod
+    def _visual_fingerprint(pixmap: QPixmap) -> str:
+        """Fingerprint sparse pixels across the frame actually painted by QLabel."""
+        image = pixmap.toImage()
+        if image.isNull():
+            return ""
+        digest = hashlib.blake2b(digest_size=8)
+        # A 16x16 sample is bounded work for the one selected fullscreen feed;
+        # it detects a repeated image without hashing/copying the full frame.
+        for row in range(16):
+            y = min(image.height() - 1, row * image.height() // 16)
+            for column in range(16):
+                x = min(image.width() - 1, column * image.width() // 16)
+                color = image.pixelColor(x, y)
+                digest.update(bytes((color.red(), color.green(), color.blue(), color.alpha())))
+        return digest.hexdigest()
+
+    def presentation_fps(self, *, after_count: int = 0) -> float:
+        records = self.presented_history[after_count:]
+        if len(records) < 2:
+            return 0.0
+        elapsed_ns = (records[-1]["presented_monotonic_ns"]
+                      - records[0]["presented_monotonic_ns"])
+        return 0.0 if elapsed_ns <= 0 else (len(records) - 1) * 1e9 / elapsed_ns
+
+
+def source_overlay_dimensions(camera_id: str, source_mode: str = "live",
                              frame_snapshot: dict | None = None) -> tuple[int, int]:
-    """Return the pixel coordinate space used by MV3DT boxes for this source.
+    """Return the pixel coordinate space used by native tracker boxes for this source.
 
-    Offline files use the calibrated 1920x1080 canvas by default. Live cameras
+    Offline files use a 1920x1080 coordinate canvas by default. Live cameras
     may negotiate different native dimensions. Prefer dimensions carried with
     the exact image/tracker snapshot; the static per-camera map is only a
     fallback for older feeds that lack source geometry.
@@ -97,13 +334,13 @@ def overlay_source_dimensions(camera_id: str, source_mode: str = "live",
         except (TypeError, ValueError):
             pass
     key = camera_id.upper().replace("-", "")
-    default_width = os.getenv("MV3DT_OVERLAY_WIDTH", "1920")
-    default_height = os.getenv("MV3DT_OVERLAY_HEIGHT", "1080")
+    default_width = os.getenv("CAMERA_OVERLAY_WIDTH", "1920")
+    default_height = os.getenv("CAMERA_OVERLAY_HEIGHT", "1080")
     if source_mode != "live":
         return max(1, int(default_width)), max(1, int(default_height))
     verified_width, verified_height = VERIFIED_LIVE_SOURCE_DIMENSIONS.get(key, (int(default_width), int(default_height)))
-    width = os.getenv(f"MV3DT_OVERLAY_WIDTH_{key}", verified_width)
-    height = os.getenv(f"MV3DT_OVERLAY_HEIGHT_{key}", verified_height)
+    width = os.getenv(f"CAMERA_OVERLAY_WIDTH_{key}", verified_width)
+    height = os.getenv(f"CAMERA_OVERLAY_HEIGHT_{key}", verified_height)
     return max(1, int(width)), max(1, int(height))
 
 
@@ -201,24 +438,47 @@ def snapshot_bbox_rows(
 
 
 class CameraTile(QFrame):
-    acceptance_bbox_selected = Signal(str, object, object)
-
-    def __init__(self, camera_id: str, ml_video_base_url: str, parent: QWidget | None = None) -> None:
+    def __init__(self, camera_id: str, parent: QWidget | None = None,
+                 *, mosaic_backed_preview: bool = False) -> None:
         super().__init__(parent)
         self.camera_id = camera_id
+        self.mosaic_backed_preview = bool(mosaic_backed_preview)
+        # Temporal object evidence is retained only for the existing explicit
+        # fullscreen verifier run. Ordinary Camera Wall operation stays lean.
+        self.fullscreen_tracking_diagnostics_enabled = bool(
+            os.getenv("V11_UI_FULLSCREEN_SEQUENCE_OUTPUT")
+        )
         # Shared memory is the sole video contract. The old MJPEG endpoint is
         # intentionally unsupported; never open another network video reader.
         self.use_shared_memory = True
         # Read on the existing Qt socket-notification event. The mmap reader is
         # latest-only and copies pixels only for a new committed sequence; a
         # second worker/signal handoff previously added up to ~22 ms at P95.
-        self.preview_reader = PreviewFrameReader(_preview_path(camera_id))
+        self.preview_reader = (None if self.mosaic_backed_preview
+                               else PreviewFrameReader(_preview_path(camera_id)))
         self.fullscreen_reader: PreviewFrameReader | None = None
+        self.fullscreen_preview_path = Path(
+            os.getenv("V11_UI_FULLSCREEN_PREVIEW_PATH", MOSAIC_FULLSCREEN_PREVIEW_PATH)
+            if self.mosaic_backed_preview else FULLSCREEN_PREVIEW_PATH
+        )
+        self.fullscreen_request_path = Path(
+            os.getenv("V11_UI_FULLSCREEN_REQUEST_PATH", MOSAIC_FULLSCREEN_REQUEST_PATH)
+            if self.mosaic_backed_preview else FULLSCREEN_REQUEST_PATH
+        )
         self.fullscreen_last_sequence = 0
+        self.fullscreen_request_sent_monotonic_ns = 0
+        self.fullscreen_request_received_monotonic_ns = 0
+        self.fullscreen_request_error: str | None = None
+        self.fullscreen_valid_frame_count = 0
+        self.fullscreen_invalid_frame_count = 0
+        self.fullscreen_first_frame: dict | None = None
+        self.fullscreen_publisher_fps = 0.0
         self.fullscreen_current_image: QImage | None = None
         self.fullscreen_current_payload: bytes | None = None
         self.fullscreen_last_frame_mono = 0.0
         self.fullscreen_tracked_objects: list[dict] = []
+        self.fullscreen_tiler_objects: list[dict] = []
+        self.fullscreen_tiler_metadata: dict | None = None
         self.fullscreen_current_frame: dict | None = None
         self.fullscreen_source_dimensions: tuple[int, int] | None = None
         self.fullscreen_sync_misses = 0
@@ -229,28 +489,24 @@ class CameraTile(QFrame):
         self.fps_sample_version = 0
         self.fps_sample_mono = 0.0
         self.measured_fps = 0.0
-        self.identity_rows: list[dict] = []
         self.tracked_objects: list[dict] = []
         self.detector_proposals: list[dict] = []
         self.box_diagnostics = os.getenv("FRONTEND_BOX_DIAGNOSTICS", "0") == "1"
-        # The canonical local tracker IPC is the sole box source. An empty or
-        # stale feed means no box; identity rows never become geometry.
-        self.tracked_object_feed_supported = True
         self.current_source_frame_num: int | None = None
         self.current_tracker_frame_num: int | None = None
         self.current_pts_ns: int | None = None
         self.current_source_dimensions: tuple[int, int] | None = None
-        self.acceptance_candidates: list[dict] = []
-        self.acceptance_labels: dict[tuple[str, int], str] = {}
-        self.acceptance_enabled = False
-        self.acceptance_source_dimensions: tuple[int, int] | None = None
         self.current_image: QImage | None = None
         self.current_payload: bytes | None = None
         self.current_frame_pixmap: QPixmap | None = None
-        self.preview_diagnostic_log = Path(os.environ["MV3DT_PREVIEW_LATENCY_LOG"]) if os.getenv("MV3DT_PREVIEW_LATENCY_LOG") else None
-        self.startup_capture_dir = Path(os.environ["MV3DT_UI_STARTUP_CAPTURE_DIR"]) if os.getenv("MV3DT_UI_STARTUP_CAPTURE_DIR") else None
+        self.preview_diagnostic_log = Path(os.environ["CAMERA_WALL_PREVIEW_LATENCY_LOG"]) if os.getenv("CAMERA_WALL_PREVIEW_LATENCY_LOG") else None
+        self.paint_telemetry = PaintTelemetryAccumulator(
+            camera_id, MOSAIC_CAMERA_IDS.index(camera_id)
+            if camera_id in MOSAIC_CAMERA_IDS else -1)
+        self.paint_summary_last_ns = 0
+        self.startup_capture_dir = Path(os.environ["CAMERA_WALL_STARTUP_CAPTURE_DIR"]) if os.getenv("CAMERA_WALL_STARTUP_CAPTURE_DIR") else None
         self.startup_capture_stages: set[str] = set()
-        capture_frame = os.getenv("MV3DT_UI_CAPTURE_FRAME_NUM")
+        capture_frame = os.getenv("CAMERA_WALL_CAPTURE_FRAME_NUM")
         self.startup_capture_frame_num = int(capture_frame) if capture_frame and capture_frame.isdigit() else None
         self.session_start_ns = time.monotonic_ns()
         self.preview_notify_received_ns = 0
@@ -259,24 +515,35 @@ class CameraTile(QFrame):
         self._last_tile_render_sequence = 0
         self.displayed_pixmap_size = None
         self.fullscreen_dialog: QDialog | None = None
-        self.fullscreen_video: QLabel | None = None
+        self.fullscreen_video: _FullscreenVideoLabel | None = None
         self.fullscreen_shortcut: QShortcut | None = None
-        self.show_native = os.getenv("FRONTEND_SHOW_NATIVE_IDS", "0") == "1"
-        self.tracker_osd_baked_into_preview = False
+        self.tracker_osd_baked_into_preview = self.mosaic_backed_preview
+        self.mosaic_state = "offline" if self.mosaic_backed_preview else "disabled"
         self.source_mode = "live"
-        self.dev_room_canvas_width, self.dev_room_canvas_height = overlay_source_dimensions(camera_id)
+        self.source_canvas_width, self.source_canvas_height = source_overlay_dimensions(camera_id)
 
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.title = QLabel(camera_id)
-        self.status = QLabel("CONNECTING")
-        self.video = _ClickableVideoLabel("Connecting...")
+        self.status = QLabel("MOSAIC OFFLINE" if self.mosaic_backed_preview else "CONNECTING")
+        self.video = _CameraVideoLabel(
+            "DeepStream mosaic offline" if self.mosaic_backed_preview else "Connecting..."
+        )
         self.video.camera_tile = self
-        timing_log = os.getenv("MV3DT_PREVIEW_LATENCY_LOG")
+        timing_log = os.getenv("CAMERA_WALL_PREVIEW_LATENCY_LOG")
         self.video.preview_timing_log = Path(timing_log) if timing_log else None
         self.video.preview_camera_id = self.camera_id
         self.video.preview_timing_context = None
         self.video.preview_last_logged_sequence = 0
-        self.video.clicked.connect(self._on_video_clicked)
+        self.video.preview_timing_last_sample_monotonic_ns = 0
+        self.video.preview_timing_sample_interval_ns = 500_000_000
+        self.video.preview_timing_sample_limit = _PREVIEW_TIMING_SAMPLE_LIMIT
+        self.video.preview_timing_logged_samples = 0
+        self.video.preview_timing_dropped_samples = 0
+        self.video.preview_presentation_window_start_ns = 0
+        self.video.preview_presentation_window_start_sequence = 0
+        self.video.preview_presentation_window_count = 0
+        self.video.preview_presentation_last_log_ns = 0
+        self.video.preview_presentation_last_sequence = 0
         self.video.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video.setMinimumSize(320, 180)
         self.video.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -319,6 +586,8 @@ class CameraTile(QFrame):
     @Slot()
     def _consume_latest_preview(self, notify_received_ns: int = 0) -> None:
         """Read and paint one newest committed frame in the notifier event."""
+        if self.preview_reader is None:
+            return
         poll_start_ns = time.monotonic_ns()
         frame = self.preview_reader.read_latest(
             max_age_sec=0.25, after_sequence=self.last_version
@@ -377,9 +646,9 @@ class CameraTile(QFrame):
         self.current_tracker_frame_num = None
         self.current_pts_ns = frame.pts_ns
         self.current_source_dimensions = (
-            overlay_source_dimensions(self.camera_id, self.source_mode, snapshot)
+            source_overlay_dimensions(self.camera_id, self.source_mode, snapshot)
             if isinstance(snapshot, dict)
-            else overlay_source_dimensions(self.camera_id, self.source_mode)
+            else source_overlay_dimensions(self.camera_id, self.source_mode)
         )
         feed = snapshot if isinstance(snapshot, dict) else None
         feed_frame_matches = bool(feed is not None
@@ -471,139 +740,79 @@ class CameraTile(QFrame):
             return
 
     def _paint_overlays(self, painter: QPainter, canvas_width: int, canvas_height: int) -> None:
-        if self.tracked_object_feed_supported:
+        # DeepStream's post-OSD mosaic already contains boxes, numeric tracker
+        # IDs, and camera labels. Painting API/IPC metadata over tile crops
+        # could duplicate or misalign those overlays.
+        if self.tracker_osd_baked_into_preview:
+            return
+        if self.box_diagnostics:
+            for proposal in self.detector_proposals:
+                if proposal.get("camera_id") != self.camera_id:
+                    continue
+                try:
+                    if (self.current_tracker_frame_num is None
+                            or int(proposal.get("frame_num", -1)) != self.current_tracker_frame_num
+                            or int(proposal.get("pts_ns", -1)) != int(self.current_pts_ns)):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                bbox = proposal.get("bbox")
+                if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+                    continue
+                dimensions = bbox_coordinate_dimensions(
+                    proposal, self.current_source_dimensions or
+                    source_overlay_dimensions(self.camera_id, self.source_mode))
+                if dimensions is None:
+                    continue
+                # The approved fallback rectangle is this exact current PGIE
+                # proposal. Label it once instead of duplicating a track box.
+                if any(self._fallback_matches_proposal(row, bbox, dimensions)
+                       for row in self.tracked_objects):
+                    continue
+                coordinate_width, coordinate_height = dimensions
+                left, top, right, bottom = scale_overlay_bbox(
+                    bbox, canvas_width, canvas_height, coordinate_width, coordinate_height
+                )
+                painter.setPen(QPen(QColor(255, 170, 35), 2, Qt.PenStyle.DashLine))
+                painter.drawRect(left, top, right - left, bottom - top)
+                painter.drawText(left, max(20, top - 8), f"DET {float(proposal.get('confidence', 0.0)):.2f}")
+        for row in self.tracked_objects:
+            if row.get("camera_id") != self.camera_id:
+                continue
+            native = row.get("native_track_id")
+            pts = row.get("pts_ns")
+            if native is None or pts is None or self.current_pts_ns is None:
+                continue
+            # The feed and pixels are published from the same decoded
+            # source frame. Require frame identity and PTS so repeated or
+            # reset PTS values cannot attach geometry to another frame.
+            if not self._is_current_frame_row(row):
+                continue
+            bbox = row.get("bbox")
+            if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+                continue
+            dimensions = bbox_coordinate_dimensions(
+                row, self.current_source_dimensions or
+                source_overlay_dimensions(self.camera_id, self.source_mode))
+            if dimensions is None:
+                continue
+            coordinate_width, coordinate_height = dimensions
+            left, top, right, bottom = scale_overlay_bbox(
+                bbox, canvas_width, canvas_height, coordinate_width, coordinate_height
+            )
             if self.box_diagnostics:
-                for proposal in self.detector_proposals:
-                    if proposal.get("camera_id") != self.camera_id:
-                        continue
-                    try:
-                        if (self.current_tracker_frame_num is None
-                                or int(proposal.get("frame_num", -1)) != self.current_tracker_frame_num
-                                or int(proposal.get("pts_ns", -1)) != int(self.current_pts_ns)):
-                            continue
-                    except (TypeError, ValueError):
-                        continue
-                    bbox = proposal.get("bbox")
-                    if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
-                        continue
-                    dimensions = bbox_coordinate_dimensions(
-                        proposal, self.current_source_dimensions or
-                        overlay_source_dimensions(self.camera_id, self.source_mode))
-                    if dimensions is None:
-                        continue
-                    # The approved fallback rectangle is this exact current PGIE
-                    # proposal. Label it once as FALLBACK instead of painting a
-                    # visually duplicate DET rectangle over the same pixels.
-                    fallback_duplicate = any(self._fallback_matches_proposal(
-                        row, bbox, dimensions
-                    ) for row in self.tracked_objects)
-                    if fallback_duplicate:
-                        continue
-                    coordinate_width, coordinate_height = dimensions
-                    left, top, right, bottom = scale_overlay_bbox(
-                        bbox, canvas_width, canvas_height, coordinate_width, coordinate_height
-                    )
-                    painter.setPen(QPen(QColor(255, 170, 35), 2, Qt.PenStyle.DashLine))
-                    painter.drawRect(left, top, right - left, bottom - top)
-                    painter.drawText(left, max(20, top - 8), f"DET {float(proposal.get('confidence', 0.0)):.2f}")
-            for row in self.tracked_objects:
-                if row.get("camera_id") != self.camera_id:
-                    continue
-                native = row.get("native_track_id")
-                pts = row.get("pts_ns")
-                if native is None or pts is None or self.current_pts_ns is None:
-                    continue
-                # The feed and pixels are published from the same decoded
-                # source frame. Require frame identity and PTS so repeated or
-                # reset PTS values cannot attach geometry to another frame.
-                if not self._is_current_frame_row(row):
-                    continue
-                bbox = row.get("bbox")
-                if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
-                    continue
-                dimensions = bbox_coordinate_dimensions(
-                    row, self.current_source_dimensions or
-                    overlay_source_dimensions(self.camera_id, self.source_mode))
-                if dimensions is None:
-                    continue
-                coordinate_width, coordinate_height = dimensions
-                left, top, right, bottom = scale_overlay_bbox(
-                    bbox, canvas_width, canvas_height, coordinate_width, coordinate_height
-                )
-                identity = self._matching_identity_row(row)
-                if self.box_diagnostics:
-                    bbox_source = row.get("bbox_source")
-                    if isinstance(bbox_source, str) and bbox_source in FALLBACK_BBOX_SOURCES:
-                        color, prefix = QColor(40, 220, 255), "FALLBACK"
-                    else:
-                        color, prefix = QColor(70, 240, 100), "TRACK"
-                    label = f"{prefix} native:{native}"
-                elif identity is None:
-                    color = QColor(255, 210, 40)
-                    label = f"Unknown | native:{native}"
+                bbox_source = row.get("bbox_source")
+                if isinstance(bbox_source, str) and bbox_source in FALLBACK_BBOX_SOURCES:
+                    color, prefix = QColor(40, 220, 255), "FALLBACK"
                 else:
-                    color = QColor(80, 220, 80) if str(identity.get("application_id")) == "Person_01" else QColor(40, 165, 255)
-                    label = f"{identity.get('application_id', 'Unknown')} | native:{native}"
-                painter.setPen(QPen(color, 3))
-                painter.drawRect(left, top, right - left, bottom - top)
-                painter.drawText(left, max(20, top - 8), label)
-        else:
-            # Compatibility for older room-pair payloads that predate the
-            # distinct tracked-object feed.
-            for row in self.identity_rows:
-                bbox = row.get("bbox")
-                if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
-                    continue
-                if self.camera_id in {"CAM-01", "CAM-04"}:
-                    coordinate_width, coordinate_height = (
-                        self.acceptance_source_dimensions or self.current_source_dimensions
-                        or overlay_source_dimensions(self.camera_id, self.source_mode)
-                    )
-                else:
-                    coordinate_width, coordinate_height = (
-                        self.current_source_dimensions or (
-                            self.current_image.width() if self.current_image is not None else canvas_width,
-                            self.current_image.height() if self.current_image is not None else canvas_height,
-                        )
-                    )
-                left, top, right, bottom = scale_overlay_bbox(
-                    bbox,
-                    canvas_width,
-                    canvas_height,
-                    coordinate_width,
-                    coordinate_height,
-                )
-                color = QColor(80, 220, 80) if str(row.get("application_id")) == "Person_01" else QColor(40, 165, 255)
-                painter.setPen(QPen(color, 3))
-                painter.drawRect(left, top, right - left, bottom - top)
-                label = f"{row.get('application_id', 'Unknown')} | {self.camera_id}"
-                painter.drawText(left, max(20, top - 8), label)
-                if self.show_native:
-                    native = row.get("debug", {}).get("native_mv3dt_id", "?")
-                    painter.drawText(left, min(canvas_height - 6, bottom + 18), f"native:{native}")
-        if self.acceptance_enabled:
-            for row in self.acceptance_candidates:
-                bbox = row.get("bbox")
-                native = row.get("native_track_id")
-                if not isinstance(bbox, (list, tuple)) or len(bbox) < 4 or native is None:
-                    continue
-                if row.get("camera_id") != self.camera_id:
-                    continue
-                dimensions = bbox_coordinate_dimensions(
-                    row, self.acceptance_source_dimensions or self.current_source_dimensions or
-                    overlay_source_dimensions(self.camera_id, self.source_mode))
-                if dimensions is None:
-                    continue
-                coordinate_width, coordinate_height = dimensions
-                left, top, right, bottom = scale_overlay_bbox(
-                    bbox, canvas_width, canvas_height, coordinate_width, coordinate_height
-                )
-                tester = self.acceptance_labels.get((self.camera_id, int(native)))
-                if tester:
-                    painter.setPen(QPen(QColor(255, 70, 220), 4))
-                    painter.drawRect(left, top, right - left, bottom - top)
-                    painter.drawText(left, max(20, top - 10), f"{tester} · ACCEPTANCE ONLY")
-
+                    color, prefix = QColor(70, 240, 100), "TRACK"
+                label = f"{prefix} native:{native}"
+            else:
+                color = QColor(70, 240, 100)
+                label = f"Person · track {native}"
+            painter.setPen(QPen(color, 3))
+            painter.drawRect(left, top, right - left, bottom - top)
+            painter.drawText(left, max(20, top - 8), label)
     def _is_current_frame_row(self, row: dict) -> bool:
         """Whether a tracked-object row belongs to the preview frame being painted."""
         if self.current_tracker_frame_num is None or self.current_pts_ns is None:
@@ -631,7 +840,7 @@ class CameraTile(QFrame):
             return False
         dimensions = bbox_coordinate_dimensions(
             row, self.current_source_dimensions or
-            overlay_source_dimensions(self.camera_id, self.source_mode))
+            source_overlay_dimensions(self.camera_id, self.source_mode))
         if dimensions != proposal_dimensions:
             return False
         try:
@@ -644,35 +853,6 @@ class CameraTile(QFrame):
         painter = QPainter(pixmap)
         self._paint_overlays(painter, pixmap.width(), pixmap.height())
         painter.end()
-
-    def _matching_identity_row(self, tracked: dict) -> dict | None:
-        try:
-            native = int(tracked["native_track_id"])
-            frame = int(tracked.get("frame", tracked.get("source_frame_number")))
-        except (KeyError, TypeError, ValueError):
-            return None
-        matches = []
-        for row in self.identity_rows:
-            if row.get("camera_id") != self.camera_id:
-                continue
-            try:
-                row_native = row.get("native_track_id")
-                if row_native is None:
-                    row_native = (row.get("debug") or {}).get("native_mv3dt_id")
-                if row_native is None or int(row_native) != native:
-                    continue
-                row_frame = int(row["frame"])
-                object_generation = tracked.get("track_generation")
-                row_generation = row.get("track_generation")
-                if (object_generation is not None and row_generation is not None
-                        and int(object_generation) != int(row_generation)):
-                    continue
-            except (KeyError, TypeError, ValueError):
-                continue
-            delta = abs(row_frame - frame)
-            if delta <= 2 and str(row.get("application_id", "")).startswith("Person_"):
-                matches.append((delta, row))
-        return min(matches, key=lambda item: item[0])[1] if matches else None
 
     def _update_tile_pixmap(self) -> None:
         if self.current_image is None:
@@ -746,57 +926,226 @@ class CameraTile(QFrame):
             self._capture_startup_stage("fullscreen", fullscreen_image.bits().tobytes(), timing,
                                         fullscreen_image.bytesPerLine(), "RGB32",
                                         fullscreen_image.width(), fullscreen_image.height())
-        self.fullscreen_video.setPixmap(pixmap)
-        if self.fullscreen_video.isVisible():
-            self.fullscreen_video.repaint()
+        current_frame = self.fullscreen_current_frame or {}
+        identity = {
+            "camera_id": self.camera_id,
+            "source_id": current_frame.get("source_id"),
+            "sequence": int(current_frame.get("sequence", 0)),
+            "source_frame_sequence": current_frame.get("source_frame_sequence"),
+            "selection_generation": current_frame.get("selection_generation"),
+            "pts_ns": current_frame.get("pts_ns"),
+            "source_frame_num": current_frame.get("source_frame_num"),
+            "frame_num": current_frame.get("frame_num"),
+            "source_generation_valid": current_frame.get("source_generation_valid"),
+            "source_generation": current_frame.get("source_generation"),
+            "source_generation_status": current_frame.get("source_generation_status"),
+            "source_identity_stage": current_frame.get("source_identity_stage"),
+            "identity_correlation": current_frame.get("identity_correlation"),
+            "width": int(self.fullscreen_current_image.width()),
+            "height": int(self.fullscreen_current_image.height()),
+        }
+        if self.fullscreen_tracking_diagnostics_enabled:
+            identity["tracking_frame"] = self._fullscreen_tracking_frame_bundle(current_frame)
+        self.fullscreen_video.set_video_frame(pixmap, identity)
+
+    @staticmethod
+    def _tracking_person_rows(rows: list[dict], frame_identity: dict) -> list[dict]:
+        fields = (
+            "camera_id", "source_id", "frame_num", "source_frame_num", "pts_ns",
+            "source_generation_valid", "source_generation", "object_id",
+            "native_track_id", "tracked", "class_id", "obj_label",
+            "bbox", "bbox_source", "bbox_coordinate_space", "bbox_coordinate_width",
+            "bbox_coordinate_height", "rect_params",
+        )
+        result = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                if int(row.get("class_id", -1)) != 0:
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                continue
+            exact = (
+                row.get("camera_id") == frame_identity.get("camera_id")
+                and row.get("source_id") == frame_identity.get("source_id")
+                and row.get("pts_ns") == frame_identity.get("pts_ns")
+                and row.get("source_frame_num") == frame_identity.get("source_frame_num")
+                and row.get("frame_num") == frame_identity.get("frame_num")
+                and (frame_identity.get("source_generation_valid") is not True
+                     or (row.get("source_generation_valid") is True
+                         and row.get("source_generation") == frame_identity.get("source_generation")))
+            )
+            item = {key: copy.deepcopy(row.get(key)) for key in fields}
+            item["exact_frame_identity"] = exact
+            result.append(item)
+        return result
+
+    def _fullscreen_tracking_frame_bundle(self, frame: dict) -> dict:
+        """Freeze exact-frame Person metadata alongside the pixmap sent to Qt."""
+        generation = frame.get("source_generation")
+        generation_valid = (frame.get("source_generation_valid") is True
+                            and type(generation) is int and 0 <= generation < (1 << 64))
+        identity_fields = (
+            "camera_id", "source_id", "frame_num", "source_frame_num", "pts_ns",
+            "source_frame_sequence", "selection_generation", "source_generation_valid",
+            "source_generation",
+            "source_identity_stage", "identity_correlation",
+        )
+        native_identity = {key: frame.get(key) for key in identity_fields}
+        metadata = frame.get("fullscreen_metadata")
+        metadata_status = "MISSING"
+        if isinstance(metadata, dict):
+            metadata_status = "EXACT" if (
+                metadata.get("matched") is True
+                and metadata.get("selection_generation") == frame.get("selection_generation")
+                and metadata.get("branch_pts_valid") is True
+            ) else "UNMATCHED"
+        pre = self._tracking_person_rows(self.fullscreen_tracked_objects, frame)
+        post = self._tracking_person_rows(self.fullscreen_tiler_objects, frame)
+        pre_ids = sorted((str(row.get("native_track_id")) for row in pre))
+        post_ids = sorted((str(row.get("native_track_id")) for row in post))
+        return {
+            "camera_id": frame.get("camera_id"),
+            "source_id": frame.get("source_id"),
+            "ipc_sequence": frame.get("sequence"),
+            "source_frame_sequence": frame.get("source_frame_sequence"),
+            "selection_generation": frame.get("selection_generation"),
+            "source_generation_valid": frame.get("source_generation_valid") is True,
+            "source_generation": generation if generation_valid else None,
+            "source_generation_status": "AVAILABLE" if generation_valid else "NOT_AVAILABLE",
+            "frame_num": frame.get("frame_num"),
+            "source_frame_num": frame.get("source_frame_num"),
+            "pts_ns": frame.get("pts_ns"),
+            "source_identity_stage": frame.get("source_identity_stage"),
+            "identity_correlation": frame.get("identity_correlation"),
+            "native_metadata_identity": native_identity,
+            "bbox_coordinate_width": frame.get("bbox_coordinate_width"),
+            "bbox_coordinate_height": frame.get("bbox_coordinate_height"),
+            "native_metadata_status": metadata_status,
+            "metadata_truncated": bool(
+                frame.get("source_objects_truncated")
+                or frame.get("fullscreen_objects_truncated")
+            ),
+            "pre_post_person_ids_match": pre_ids == post_ids,
+            "person_tracks_pre_tiler": pre,
+            "person_tracks_post_tiler": post,
+        }
 
     def _refresh_fullscreen_preview(self, notify_received_ns: int = 0) -> None:
         if (self.fullscreen_reader is None or self.fullscreen_video is None
                 or self.fullscreen_dialog is None or not self.fullscreen_dialog.isVisible()):
             return
         poll_start = time.monotonic_ns()
-        frame = self.fullscreen_reader.read_latest(max_age_sec=0.25,
-                                                   after_sequence=self.fullscreen_last_sequence)
+        frame = self.fullscreen_reader.read_latest(
+            max_age_sec=0.25,
+            after_sequence=self.fullscreen_last_sequence,
+            # A selected 1080p publish holds the IPC slot lock while copying
+            # the frame. The GUI must skip a busy slot rather than wait on its
+            # event thread; the next Qt tick will read the newest sequence.
+            nonblocking_lock=self.mosaic_backed_preview,
+        )
         if frame is None:
             if (self.fullscreen_last_frame_mono > 0.0
                     and time.monotonic() - self.fullscreen_last_frame_mono > 0.25):
                 self.fullscreen_current_image = None
                 self.fullscreen_current_payload = None
                 self.fullscreen_tracked_objects = []
+                self.fullscreen_tiler_objects = []
+                self.fullscreen_tiler_metadata = None
                 self.fullscreen_video.clear()
                 self.fullscreen_video.setText("STALE · waiting for current 1920×1080 frame")
             return
         self.fullscreen_last_sequence = frame.sequence
         receive_ns = time.monotonic_ns()
         snapshot = frame.tracker_snapshot
+        expected_source_id = (MOSAIC_CAMERA_IDS.index(self.camera_id)
+                              if self.mosaic_backed_preview and self.camera_id in MOSAIC_CAMERA_IDS
+                              else None)
+        selection_generation = snapshot.get("selection_generation") if isinstance(snapshot, dict) else None
         if (frame.width != 1920 or frame.height != 1080 or not isinstance(snapshot, dict)
                 or snapshot.get("camera_id") != self.camera_id
+                or (expected_source_id is not None and
+                    int(snapshot.get("source_id", -1)) != expected_source_id)
+                or (self.mosaic_backed_preview and
+                    (type(selection_generation) is not int or selection_generation <= 0))
                 or int(snapshot.get("pts_ns", -1)) != frame.pts_ns
-                or int(snapshot.get("source_frame_num", -1)) != frame.source_frame_num):
+                or int(snapshot.get("source_frame_num", -1)) != frame.source_frame_num
+                or int(snapshot.get("source_frame_sequence", 0)) <= 0
+                or snapshot.get("source_identity_stage") != "post_tracker_pre_tiler"
+                or snapshot.get("identity_correlation") != "gst_buffer_pts_exact"
+                or not (snapshot.get("source_frame_num_valid")
+                        or snapshot.get("source_pts_valid"))
+                or (self.mosaic_backed_preview and
+                    frame.timestamp_ns <= self.fullscreen_request_sent_monotonic_ns)):
             self.fullscreen_sync_misses += 1
+            self.fullscreen_invalid_frame_count += 1
             return
         image = QImage(frame.payload, frame.width, frame.height, frame.stride,
                        QImage.Format.Format_RGB32)
         if image.isNull():
             self.fullscreen_sync_misses += 1
+            self.fullscreen_invalid_frame_count += 1
             return
         self.fullscreen_current_payload = frame.payload
         self.fullscreen_current_image = image
         self.fullscreen_last_frame_mono = time.monotonic()
-        self.fullscreen_source_dimensions = overlay_source_dimensions(self.camera_id, self.source_mode, snapshot)
+        self.fullscreen_valid_frame_count += 1
+        self.fullscreen_publisher_fps = float(frame.fps)
+        if self.fullscreen_request_received_monotonic_ns == 0:
+            self.fullscreen_request_received_monotonic_ns = receive_ns
+        self.fullscreen_source_dimensions = source_overlay_dimensions(self.camera_id, self.source_mode, snapshot)
         fullscreen_bbox_dimensions = snapshot_bbox_coordinate_dimensions(
             snapshot, self.fullscreen_source_dimensions)
         self.fullscreen_tracked_objects = snapshot_bbox_rows(
             snapshot, "objects", fullscreen_bbox_dimensions)
+        self.fullscreen_tiler_objects = snapshot_bbox_rows(
+            snapshot, "fullscreen_objects", (frame.width, frame.height))
+        fullscreen_metadata = snapshot.get("fullscreen_metadata")
+        self.fullscreen_tiler_metadata = (
+            fullscreen_metadata if isinstance(fullscreen_metadata, dict) else None
+        )
+        source_generation_valid = getattr(frame, "source_generation_valid", False) is True
+        source_generation = (
+            getattr(frame, "source_generation", None) if source_generation_valid else None
+        )
         for row in self.fullscreen_tracked_objects:
             row["source_frame_width"] = self.fullscreen_source_dimensions[0]
             row["source_frame_height"] = self.fullscreen_source_dimensions[1]
         self.fullscreen_current_frame = {
+            "sequence": frame.sequence,
+            "source_id": snapshot.get("source_id"),
+            "camera_id": snapshot.get("camera_id"),
             "pts_ns": frame.pts_ns,
             "source_frame_num": frame.source_frame_num,
+            "frame_num": snapshot.get("frame_num"),
+            "source_frame_sequence": int(snapshot["source_frame_sequence"]),
+            "selection_generation": selection_generation,
+            # This is read only from this immutable per-frame snapshot. The
+            # SIX_PROGRESS side channel is deliberately not joined by time.
+            "source_generation": source_generation,
+            "source_generation_valid": source_generation_valid,
+            "source_generation_status": "AVAILABLE"
+                if source_generation_valid else "NOT_AVAILABLE",
+            "source_frame_width": self.fullscreen_source_dimensions[0],
+            "source_frame_height": self.fullscreen_source_dimensions[1],
+            "bbox_coordinate_width": (
+                fullscreen_bbox_dimensions[0] if fullscreen_bbox_dimensions else None
+            ),
+            "bbox_coordinate_height": (
+                fullscreen_bbox_dimensions[1] if fullscreen_bbox_dimensions else None
+            ),
+            "source_objects_truncated": snapshot.get("source_objects_truncated", False),
+            "fullscreen_objects_truncated": snapshot.get("fullscreen_objects_truncated", False),
+            "source_identity_stage": snapshot.get("source_identity_stage"),
+            "identity_correlation": snapshot.get("identity_correlation"),
+            "fullscreen_metadata": self.fullscreen_tiler_metadata,
+            "fullscreen_tiler_objects": self.fullscreen_tiler_objects,
             "tracker_frame_num": frame.tracker_frame_num,
             "t7_notify_received_monotonic_ns": notify_received_ns,
         }
+        if self.fullscreen_first_frame is None:
+            self.fullscreen_first_frame = dict(self.fullscreen_current_frame)
         paint_context = {
             "camera_id": self.camera_id,
             "sequence": frame.sequence,
@@ -825,14 +1174,19 @@ class CameraTile(QFrame):
         self.fullscreen_video.preview_last_logged_sequence = 0
         self._update_fullscreen_pixmap()
 
-    def _open_fullscreen(self) -> None:
+    def _open_fullscreen(self) -> bool:
         if self.current_image is None:
-            return
+            return False
+        if self.mosaic_backed_preview:
+            wall = self.parentWidget()
+            for camera_id, other in getattr(wall, "tiles", {}).items():
+                if camera_id != self.camera_id and other.fullscreen_dialog is not None:
+                    other.fullscreen_dialog.close()
         if self.fullscreen_dialog is None:
             dialog = QDialog(self.window(), Qt.WindowType.Window)
             dialog.setWindowTitle(f"{self.camera_id} — live preview")
             dialog.setStyleSheet("background: black;")
-            label = QLabel(dialog)
+            label = _FullscreenVideoLabel(dialog)
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             label.setStyleSheet("background: black;")
             layout = QVBoxLayout(dialog)
@@ -843,15 +1197,70 @@ class CameraTile(QFrame):
             dialog.finished.connect(self._on_fullscreen_closed)
             self.fullscreen_dialog = dialog
             self.fullscreen_video = label
+        if self.mosaic_backed_preview:
+            # The optional native selected-source branch reuses this pipeline's
+            # tracked frames and publishes at source aspect ratio. Never upscale
+            # the 640x360 tile crop as a fullscreen substitute.
+            self.fullscreen_reader = PreviewFrameReader(str(self.fullscreen_preview_path))
+            self._reset_fullscreen_verification()
+            previous = self.fullscreen_reader.read_latest(
+                max_age_sec=365 * 24 * 60 * 60, metadata_only=True, nonblocking_lock=True,
+            )
+            if previous is not None:
+                # The selected-source slot can still contain the last camera's
+                # frame. Require a later publication after this request.
+                self.fullscreen_last_sequence = previous.sequence
+            if not _set_fullscreen_preview_request(self.camera_id, self.fullscreen_request_path):
+                self.fullscreen_request_error = "fullscreen_request_write_failed"
+                self.fullscreen_reader.close()
+                self.fullscreen_reader = None
+                if self.fullscreen_video is not None:
+                    self.fullscreen_video.setText("Fullscreen selection unavailable")
+                return False
+            self.fullscreen_request_sent_monotonic_ns = time.monotonic_ns()
+            self.fullscreen_dialog.showFullScreen()
+            if self.fullscreen_video is not None:
+                self.fullscreen_video.setText("Preparing synchronized 1920×1080 preview…")
+            self._refresh_fullscreen_preview()
+            return True
         self.fullscreen_reader = PreviewFrameReader(FULLSCREEN_PREVIEW_PATH)
-        self.fullscreen_last_sequence = 0
-        _set_fullscreen_preview_request(self.camera_id)
+        self._reset_fullscreen_verification()
+        if not _set_fullscreen_preview_request(self.camera_id):
+            self.fullscreen_request_error = "fullscreen_request_write_failed"
+            self.fullscreen_reader.close()
+            self.fullscreen_reader = None
+            if self.fullscreen_video is not None:
+                self.fullscreen_video.setText("Fullscreen selection unavailable")
+            return False
+        self.fullscreen_request_sent_monotonic_ns = time.monotonic_ns()
         self.fullscreen_dialog.showFullScreen()
         if self.fullscreen_video is not None:
             self.fullscreen_video.setText("Preparing synchronized 1920×1080 preview…")
+        return True
+
+    def _reset_fullscreen_verification(self) -> None:
+        self.fullscreen_last_sequence = 0
+        self.fullscreen_request_sent_monotonic_ns = 0
+        self.fullscreen_request_received_monotonic_ns = 0
+        self.fullscreen_request_error = None
+        self.fullscreen_valid_frame_count = 0
+        self.fullscreen_invalid_frame_count = 0
+        self.fullscreen_first_frame = None
+        self.fullscreen_publisher_fps = 0.0
+        self.fullscreen_tracked_objects = []
+        self.fullscreen_tiler_objects = []
+        self.fullscreen_tiler_metadata = None
+        if self.fullscreen_video is not None:
+            self.fullscreen_video.reset_presentations()
 
     def _on_fullscreen_closed(self, *_args) -> None:
-        _set_fullscreen_preview_request(None)
+        self.fullscreen_tracking_diagnostics_enabled = False
+        if not self.mosaic_backed_preview:
+            request_cleared = _set_fullscreen_preview_request(None)
+        else:
+            request_cleared = _set_fullscreen_preview_request(None, self.fullscreen_request_path)
+        if not request_cleared:
+            self.fullscreen_request_error = "fullscreen_request_clear_failed"
         if self.fullscreen_reader is not None:
             self.fullscreen_reader.close()
             self.fullscreen_reader = None
@@ -859,8 +1268,12 @@ class CameraTile(QFrame):
         self.fullscreen_current_payload = None
         self.fullscreen_last_frame_mono = 0.0
         self.fullscreen_tracked_objects = []
+        self.fullscreen_tiler_objects = []
+        self.fullscreen_tiler_metadata = None
         self.fullscreen_current_frame = None
         self.fullscreen_last_sequence = 0
+        if self.fullscreen_video is not None:
+            self.fullscreen_video.reset_presentations()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -869,6 +1282,9 @@ class CameraTile(QFrame):
 
     def refresh(self, notify_received_ns: int = 0) -> None:
         """Read only the newest committed sequence and paint it immediately."""
+        if self.mosaic_backed_preview:
+            # CameraWall polls the one mosaic mailbox once per UI tick.
+            return
         self._consume_latest_preview(notify_received_ns)
         self._refresh_fullscreen_preview(notify_received_ns)
         if self.last_version == 0:
@@ -885,104 +1301,106 @@ class CameraTile(QFrame):
             self.video.clear()
 
     def is_connected(self) -> bool:
+        if self.mosaic_backed_preview:
+            # A fresh composite proves only that the producer published a
+            # mosaic. It cannot prove that this tile's source is healthy.
+            return False
         return self.last_version > 0 and time.monotonic() - self.last_frame_mono <= 0.25
+
+    def set_mosaic_frame(self, image: QImage, sequence: int,
+                         received_monotonic: float, *,
+                         producer_published_monotonic_ns: int = 0,
+                         ipc_read_completed_monotonic_ns: int = 0,
+                         owned_image_ready_monotonic_ns: int = 0) -> None:
+        if not self.mosaic_backed_preview:
+            raise RuntimeError("mosaic frames can only be assigned in mosaic-backed mode")
+        if image.isNull() or (image.width(), image.height()) != (640, 360):
+            raise ValueError("Camera Wall mosaic card requires one 640x360 tile")
+        self.last_version = int(sequence)
+        self.last_frame_mono = float(received_monotonic)
+        self.current_image = image
+        self.current_payload = None
+        self.current_frame_pixmap = None
+        self.current_source_dimensions = (image.width(), image.height())
+        self.current_source_frame_num = None
+        self.current_tracker_frame_num = None
+        self.current_pts_ns = None
+        self.tracked_objects = []
+        self.detector_proposals = []
+        # Optional evidence is explicitly composite-scoped. Mosaic v4 has a
+        # publication sequence and host-monotonic timestamp, but no exact
+        # source-frame identity for each cached tiler tile.
+        if self.video.preview_timing_log is not None:
+            self.video.preview_timing_context = {
+                "measurement_scope": "mosaic_publication_to_qt_tile_paint",
+                "camera_id": self.camera_id,
+                "source_id": MOSAIC_CAMERA_IDS.index(self.camera_id),
+                "source_frame_identity": "NOT_OBSERVED_MOSAIC_V4",
+                "source_frame_identity_reason": "tiler cache and IPC v4 do not identify each tile's source frame",
+                "sequence": int(sequence),
+                "mosaic_sequence": int(sequence),
+                "t6_mosaic_publish_monotonic_ns": int(producer_published_monotonic_ns),
+                "t7_ipc_read_completed_monotonic_ns": int(ipc_read_completed_monotonic_ns),
+                "t7b_owned_image_ready_monotonic_ns": int(owned_image_ready_monotonic_ns),
+                "t7c_tile_update_monotonic_ns": time.monotonic_ns(),
+            }
+        else:
+            self.video.preview_timing_context = None
+        self.mosaic_state = "fresh"
+        self.paint_telemetry.observe_state("fresh", time.monotonic_ns())
+        self.status.setText("MOSAIC VIEW")
+        self.video.setText("")
+        self._draw_frame(image)
+        self._update_fullscreen_pixmap()
+
+    def set_mosaic_state(self, state: str) -> None:
+        if not self.mosaic_backed_preview:
+            return
+        if state not in {"offline", "stale", "invalid"}:
+            raise ValueError("mosaic state must be offline, stale, or invalid")
+        if self.mosaic_state == state:
+            return
+        self.mosaic_state = state
+        self.paint_telemetry.observe_state(state, time.monotonic_ns())
+        self.current_image = None
+        self.current_payload = None
+        self.current_frame_pixmap = None
+        self.tracked_objects = []
+        self.detector_proposals = []
+        self.video.clear()
+        self.video.setText({
+            "offline": "DeepStream mosaic offline",
+            "stale": "DeepStream mosaic stale",
+            "invalid": "DeepStream mosaic frame invalid",
+        }[state])
+        self.status.setText({
+            "offline": "MOSAIC OFFLINE",
+            "stale": "MOSAIC STALE",
+            "invalid": "MOSAIC INVALID",
+        }[state])
+        if self.fullscreen_video is not None and self.fullscreen_dialog is not None:
+            self.fullscreen_current_image = None
+            self.fullscreen_video.clear()
+            self.fullscreen_video.setText(self.video.text())
+        self.update()
 
     def close_reader(self) -> None:
         if self.fullscreen_dialog is not None:
             self.fullscreen_dialog.close()
         self._on_fullscreen_closed()
-        self.preview_reader.close()
+        if self.preview_reader is not None:
+            self.preview_reader.close()
+            self.preview_reader = None
         if self.reader is not None:
             self.reader.stop()
             self.reader.join()
-
-    def set_identity_rows(self, rows: list[dict]) -> None:
-        self.identity_rows = list(rows)
-
-    def set_tracked_objects(self, rows: list[dict], supported: bool) -> None:
-        # Legacy room-pair object rows are no longer allowed to drive boxes;
-        # the frame-locked native tracker IPC is read alongside each preview.
-        self.tracked_object_feed_supported = True
 
     def set_source_mode(self, mode: str) -> None:
         self.source_mode = mode if mode in {"replay", "live"} else "live"
         replay = self.source_mode == "replay" and self.camera_id in {"CAM-01", "CAM-04"}
         self.title.setText(f"{self.camera_id} | REPLAY" if replay else self.camera_id)
 
-    def set_acceptance_mode(self, enabled: bool) -> None:
-        self.acceptance_enabled = bool(enabled)
-        if not self.acceptance_enabled:
-            self.acceptance_candidates = []
-            self.acceptance_labels = {}
-            self.acceptance_source_dimensions = None
-        if self.current_image is not None:
-            self._draw_frame(self.current_image)
-        else:
-            self.update()
-
-    def set_acceptance_candidates(self, candidates: list[dict]) -> None:
-        self.acceptance_candidates = [
-            row for row in candidates if row.get("camera_id") == self.camera_id
-        ] if self.acceptance_enabled else []
-        if self.acceptance_enabled:
-            dimension_row = next((row for row in self.acceptance_candidates
-                                  if int(row.get("source_frame_width") or 0) > 0
-                                  and int(row.get("source_frame_height") or 0) > 0), None)
-            if dimension_row is not None:
-                self.acceptance_source_dimensions = (
-                    int(dimension_row["source_frame_width"]),
-                    int(dimension_row["source_frame_height"]),
-                )
-        if self.current_image is not None:
-            self._draw_frame(self.current_image)
-
-    def set_acceptance_labels(self, labels: dict[tuple[str, int], str]) -> None:
-        self.acceptance_labels = dict(labels) if self.acceptance_enabled else {}
-        if self.current_image is not None:
-            self._draw_frame(self.current_image)
-
-    def _on_video_clicked(self, x: int, y: int) -> None:
-        if not self.acceptance_enabled or self.current_image is None or self.displayed_pixmap_size is None:
-            return
-        pixmap_width = max(1, int(self.displayed_pixmap_size.width()))
-        pixmap_height = max(1, int(self.displayed_pixmap_size.height()))
-        offset_x = (self.video.width() - pixmap_width) / 2.0
-        offset_y = (self.video.height() - pixmap_height) / 2.0
-        px = (float(x) - offset_x) * self.current_image.width() / pixmap_width
-        py = (float(y) - offset_y) * self.current_image.height() / pixmap_height
-        if not (0.0 <= px < self.current_image.width() and 0.0 <= py < self.current_image.height()):
-            return
-        coordinate_width, coordinate_height = (
-            self.acceptance_source_dimensions or self.current_source_dimensions
-            or overlay_source_dimensions(self.camera_id, self.source_mode)
-        )
-        source_x = px * coordinate_width / self.current_image.width()
-        source_y = py * coordinate_height / self.current_image.height()
-        matches = []
-        for row in self.acceptance_candidates:
-            bbox = row.get("bbox")
-            if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
-                continue
-            left, top, right, bottom = (float(v) for v in bbox[:4])
-            if left <= source_x <= right and top <= source_y <= bottom:
-                matches.append((max(0.0, right - left) * max(0.0, bottom - top), row))
-        if not matches:
-            return
-        row = min(matches, key=lambda item: item[0])[1]
-        bbox = row["bbox"]
-        left = max(0, int(float(bbox[0]) * self.current_image.width() / coordinate_width))
-        top = max(0, int(float(bbox[1]) * self.current_image.height() / coordinate_height))
-        right = min(self.current_image.width(), int(float(bbox[2]) * self.current_image.width() / coordinate_width + 0.999))
-        bottom = min(self.current_image.height(), int(float(bbox[3]) * self.current_image.height() / coordinate_height + 0.999))
-        if right <= left or bottom <= top:
-            return
-        crop = self.current_image.copy(left, top, right - left, bottom - top)
-        self.acceptance_bbox_selected.emit(self.camera_id, row, crop)
-
-
-class _ClickableVideoLabel(QLabel):
-    clicked = Signal(int, int)
-
+class _CameraVideoLabel(QLabel):
     def paintEvent(self, event) -> None:  # noqa: N802
         tile = getattr(self, "camera_tile", None)
         image = tile.current_image if isinstance(tile, CameraTile) else None
@@ -1028,21 +1446,98 @@ class _ClickableVideoLabel(QLabel):
         if not timing or output is None:
             return
         sequence = int(timing.get("sequence", 0))
+        paint_ns = time.monotonic_ns()
+        tile = self.parentWidget()
+        if isinstance(tile, CameraTile):
+            tile.paint_telemetry.observe_paint(sequence, paint_ns)
+            if (paint_ns - tile.paint_summary_last_ns >= PRESENTATION_SUMMARY_INTERVAL_NS):
+                _write_timing_row(output, tile.paint_telemetry.snapshot(paint_ns))
+                tile.paint_summary_last_ns = paint_ns
         if sequence <= self.preview_last_logged_sequence:
-            tile = self.parentWidget()
             if isinstance(tile, CameraTile):
                 tile.same_sequence_paint_events += 1
             return
         self.preview_last_logged_sequence = sequence
-        paint_ns = time.monotonic_ns()
+        mosaic_timing = timing.get("measurement_scope") == "mosaic_publication_to_qt_tile_paint"
+        if mosaic_timing:
+            last_sequence = int(getattr(self, "preview_presentation_last_sequence", 0))
+            if sequence > last_sequence:
+                window_start = int(getattr(self, "preview_presentation_window_start_ns", 0))
+                count = int(getattr(self, "preview_presentation_window_count", 0))
+                if not window_start:
+                    self.preview_presentation_window_start_ns = paint_ns
+                    self.preview_presentation_window_start_sequence = sequence
+                    self.preview_presentation_window_count = 1
+                else:
+                    self.preview_presentation_window_count = count + 1
+                self.preview_presentation_last_sequence = sequence
+                window_start = int(self.preview_presentation_window_start_ns)
+                count = int(self.preview_presentation_window_count)
+                elapsed_ns = paint_ns - window_start
+                last_log_ns = int(getattr(self, "preview_presentation_last_log_ns", 0))
+                if (elapsed_ns >= 1_000_000_000 and count >= 2 and
+                        (not last_log_ns or paint_ns - last_log_ns >=
+                         PRESENTATION_SUMMARY_INTERVAL_NS)):
+                    first_sequence = int(self.preview_presentation_window_start_sequence)
+                    _write_timing_row(output, {
+                        "type": "qt_composite_paint_rate_summary",
+                        "measurement_scope": "qt_painted_composite_rate",
+                        "camera_id": timing.get("camera_id"),
+                        "source_id": timing.get("source_id"),
+                        "first_mosaic_sequence": first_sequence,
+                        "last_mosaic_sequence": sequence,
+                        "distinct_composites_painted": count,
+                        "interval_monotonic_ns": elapsed_ns,
+                        "qt_paint_fps": (count - 1) * 1e9 / elapsed_ns,
+                        "t8_qt_paint_complete_monotonic_ns": paint_ns,
+                        "clock_domain": "CLOCK_MONOTONIC",
+                        "time_namespace_inode": _TIME_NAMESPACE_INODE,
+                    })
+                    self.preview_presentation_last_log_ns = paint_ns
+                    self.preview_presentation_window_start_ns = paint_ns
+                    self.preview_presentation_window_start_sequence = sequence
+                    self.preview_presentation_window_count = 1
+            last_sample_ns = int(getattr(self, "preview_timing_last_sample_monotonic_ns", 0))
+            interval_ns = int(getattr(self, "preview_timing_sample_interval_ns", 500_000_000))
+            if last_sample_ns and paint_ns - last_sample_ns < interval_ns:
+                return
+            self.preview_timing_last_sample_monotonic_ns = paint_ns
+            sample_limit = int(getattr(self, "preview_timing_sample_limit", _PREVIEW_TIMING_SAMPLE_LIMIT))
+            sample_count = int(getattr(self, "preview_timing_logged_samples", 0))
+            if sample_count >= sample_limit:
+                self.preview_timing_dropped_samples += 1
+                return
+            self.preview_timing_logged_samples = sample_count + 1
         row = {
             **timing,
-            "t8_ui_paint_monotonic_ns": paint_ns,
-            "t8_ui_paint_wall_ns": time.time_ns(),
+            "t8_qt_paint_complete_monotonic_ns": paint_ns,
+            "clock_domain": "CLOCK_MONOTONIC",
+            "time_namespace_inode": _TIME_NAMESPACE_INODE,
             "widget_width": int(self.width()),
             "widget_height": int(self.height()),
         }
-        row["t6_ui_paint_monotonic_ns"] = row["t8_ui_paint_monotonic_ns"]
+        if mosaic_timing:
+            row["sample_index"] = self.preview_timing_logged_samples
+            row["sample_limit"] = int(getattr(self, "preview_timing_sample_limit", _PREVIEW_TIMING_SAMPLE_LIMIT))
+            published_ns = int(timing.get("t6_mosaic_publish_monotonic_ns", 0))
+            read_ns = int(timing.get("t7_ipc_read_completed_monotonic_ns", 0))
+            image_ns = int(timing.get("t7b_owned_image_ready_monotonic_ns", 0))
+            valid = (published_ns > 0 and read_ns >= published_ns
+                     and image_ns >= read_ns and paint_ns >= image_ns)
+            row["clock_order_valid"] = valid
+            row["mosaic_publish_to_qt_paint_ms"] = (
+                (paint_ns - published_ns) / 1e6 if valid else None)
+            row["mosaic_publish_to_ipc_read_ms"] = (
+                (read_ns - published_ns) / 1e6 if valid else None)
+            row["ipc_read_to_owned_image_ms"] = (
+                (image_ns - read_ns) / 1e6 if valid else None)
+            row["owned_image_to_qt_paint_ms"] = (
+                (paint_ns - image_ns) / 1e6 if valid else None)
+        else:
+            # Retain the existing per-camera timing-log field for compatibility.
+            row["t8_ui_paint_monotonic_ns"] = paint_ns
+            row["t8_ui_paint_wall_ns"] = time.time_ns()
+            row["t6_ui_paint_monotonic_ns"] = paint_ns
         _write_timing_row(output, row)
         if (isinstance(tile, CameraTile) and tile.startup_capture_dir is not None
                 and "displayed" not in tile.startup_capture_stages
@@ -1066,32 +1561,49 @@ class _ClickableVideoLabel(QLabel):
         finally:
             self._capture_display_pending = False
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(int(event.position().x()), int(event.position().y()))
-        super().mousePressEvent(event)
-
-
 class CameraWall(QWidget):
-    acceptance_bbox_selected = Signal(str, object, object)
-
-    def __init__(self, ml_video_base_url: str, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *,
+                 mosaic_backed_preview: bool | None = None,
+                 mosaic_preview_path: str = MOSAIC_PREVIEW_PATH) -> None:
         super().__init__(parent)
-        self.ml_video_base_url = ml_video_base_url
         self.source_mode = "live"
+        self.mosaic_backed_preview = (
+            wall_feature_enabled() if mosaic_backed_preview is None
+            else bool(mosaic_backed_preview)
+        )
         self.tiles: dict[str, CameraTile] = {}
+        self.mosaic_preview_window = None
+        self.mosaic_preview_path = mosaic_preview_path
+        self.mosaic_mailbox: LatestFrameMailbox | None = None
+        self.mosaic_reader_thread = None
+        self.mosaic_tile_adapter = None
+        self.mosaic_frame_state = "offline" if self.mosaic_backed_preview else "disabled"
+        self.mosaic_last_frame = None
+        self.mosaic_last_sequence = 0
+        self.mosaic_mailbox_replacements = 0
         self.preview_notify_receiver: PreviewFrameNotifyReceiver | None = None
         self.preview_notify_notifier: QSocketNotifier | None = None
-        try:
-            self.preview_notify_receiver = PreviewFrameNotifyReceiver()
-            self.preview_notify_notifier = QSocketNotifier(
-                self.preview_notify_receiver.fileno(), QSocketNotifier.Type.Read, self
+        if self.mosaic_backed_preview:
+            from services.frontend.app.mosaic_preview import (
+                _MosaicReaderThread, MosaicTileAdapter,
             )
-            self.preview_notify_notifier.activated.connect(self._on_preview_notify)
-        except (OSError, RuntimeError) as exc:
-            # The 16 ms frame timer remains a safe latest-only fallback; the
-            # UI never opens a camera source if notification setup fails.
-            print(f"preview notification unavailable; retaining timer refresh: {exc}", file=sys.stderr)
+            self.mosaic_mailbox = LatestFrameMailbox()
+            self.mosaic_tile_adapter = MosaicTileAdapter()
+            self.mosaic_reader_thread = _MosaicReaderThread(
+                self.mosaic_mailbox, self.mosaic_preview_path
+            )
+            self.mosaic_reader_thread.start()
+        else:
+            try:
+                self.preview_notify_receiver = PreviewFrameNotifyReceiver()
+                self.preview_notify_notifier = QSocketNotifier(
+                    self.preview_notify_receiver.fileno(), QSocketNotifier.Type.Read, self
+                )
+                self.preview_notify_notifier.activated.connect(self._on_preview_notify)
+            except (OSError, RuntimeError) as exc:
+                # The 16 ms frame timer remains a safe latest-only fallback; the
+                # UI never opens a camera source if notification setup fails.
+                print(f"preview notification unavailable; retaining timer refresh: {exc}", file=sys.stderr)
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setSpacing(6)
@@ -1101,6 +1613,10 @@ class CameraWall(QWidget):
             self.grid.setColumnStretch(column, 1)
 
     def set_cameras(self, camera_ids: list[str]) -> None:
+        if self.mosaic_backed_preview:
+            # The producer's verified manifest defines six source-order tiles.
+            # Keep all six existing cards even while API health is unavailable.
+            camera_ids = list(MOSAIC_CAMERA_IDS)
         if list(self.tiles) == camera_ids:
             return
         for tile in self.tiles.values():
@@ -1109,14 +1625,16 @@ class CameraWall(QWidget):
             tile.deleteLater()
         self.tiles.clear()
         for index, camera_id in enumerate(camera_ids):
-            tile = CameraTile(camera_id, self.ml_video_base_url, self)
+            tile = CameraTile(camera_id, self,
+                              mosaic_backed_preview=self.mosaic_backed_preview)
             tile.set_source_mode(self.source_mode)
-            tile.acceptance_bbox_selected.connect(self.acceptance_bbox_selected.emit)
             self.tiles[camera_id] = tile
             row, column = divmod(index, 3)
             self.grid.addWidget(tile, row, column)
 
     def refresh_frames(self) -> dict:
+        if self.mosaic_backed_preview:
+            return self._refresh_mosaic_frame()
         tick_start = time.monotonic_ns()
         per_camera = {}
         changed = 0
@@ -1150,6 +1668,83 @@ class CameraWall(QWidget):
             "cameras": per_camera,
         }
 
+    def _refresh_mosaic_frame(self) -> dict:
+        """Consume one latest mosaic frame and fan out six owned crops on Qt."""
+        tick_start = time.monotonic_ns()
+        mailbox = self.mosaic_mailbox
+        adapter = self.mosaic_tile_adapter
+        if mailbox is None or adapter is None:
+            return {"duration_ns": time.monotonic_ns() - tick_start,
+                    "tiles_with_new_sequence": 0, "tiles_unchanged": len(self.tiles),
+                    "same_sequence_tile_renders": 0, "same_sequence_paint_events": 0,
+                    "mosaic_state": "offline", "cameras": {}}
+
+        from services.frontend.app.mosaic_preview import mosaic_frame_state
+        now = time.monotonic()
+        frame, sequence, replacements = mailbox.snapshot()
+        state = mosaic_frame_state(frame, now, MOSAIC_STALE_AFTER_SEC)
+        self.mosaic_mailbox_replacements = replacements
+        new_frame = state == "fresh" and frame is not self.mosaic_last_frame
+        sequence_before = {camera_id: tile.last_version
+                           for camera_id, tile in self.tiles.items()}
+        crops = {}
+        if new_frame and frame is not None and frame.image is not None:
+            try:
+                crops = adapter.split(frame.image)
+            except (RuntimeError, ValueError):
+                state = "invalid"
+                self.mosaic_last_frame = frame
+                self.mosaic_last_sequence = sequence
+                new_frame = False
+        if state != self.mosaic_frame_state:
+            if state != "fresh":
+                for tile in self.tiles.values():
+                    tile.set_mosaic_state(state)
+            self.mosaic_frame_state = state
+        if new_frame and state == "fresh" and frame is not None and frame.image is not None:
+            for camera_id in MOSAIC_CAMERA_IDS:
+                tile = self.tiles.get(camera_id)
+                crop = crops.get(camera_id)
+                if tile is not None and crop is not None:
+                    tile.set_mosaic_frame(
+                        crop, sequence, frame.received_monotonic,
+                        producer_published_monotonic_ns=frame.producer_published_monotonic_ns,
+                        ipc_read_completed_monotonic_ns=frame.ipc_read_completed_monotonic_ns,
+                        owned_image_ready_monotonic_ns=frame.owned_image_ready_monotonic_ns)
+            self.mosaic_last_frame = frame
+            self.mosaic_last_sequence = sequence
+
+        # The existing fullscreen reader polls only the selected camera's
+        # private high-resolution slot. This is not an RTSP reader; it shares
+        # the same tracked DeepStream pipeline and is serviced on the Qt thread.
+        for tile in self.tiles.values():
+            if (tile.fullscreen_reader is not None and tile.fullscreen_dialog is not None
+                    and tile.fullscreen_dialog.isVisible()):
+                tile._refresh_fullscreen_preview()
+
+        per_camera = {}
+        for camera_id, tile in self.tiles.items():
+            per_camera[camera_id] = {
+                "sequence_before": sequence_before.get(camera_id, 0),
+                "sequence_after": tile.last_version,
+                "new_sequence": bool(new_frame),
+                "image_dimensions": [tile.current_image.width(), tile.current_image.height()]
+                    if tile.current_image is not None else None,
+                "target_dimensions": [tile.video.width(), tile.video.height()],
+                "source_health": "unknown (mosaic freshness is not source health)",
+            }
+        return {
+            "duration_ns": time.monotonic_ns() - tick_start,
+            "tiles_with_new_sequence": len(self.tiles) if new_frame else 0,
+            "tiles_unchanged": 0 if new_frame else len(self.tiles),
+            "same_sequence_tile_renders": 0,
+            "same_sequence_paint_events": 0,
+            "mosaic_state": self.mosaic_frame_state,
+            "mosaic_sequence": self.mosaic_last_sequence,
+            "mosaic_mailbox_replacements": self.mosaic_mailbox_replacements,
+            "cameras": per_camera,
+        }
+
     def _on_preview_notify(self, *_args) -> None:
         receiver = self.preview_notify_receiver
         if receiver is None:
@@ -1171,37 +1766,43 @@ class CameraWall(QWidget):
                 tile._refresh_fullscreen_preview(received_ns)
 
     def connection_counts(self) -> tuple[int, int]:
+        if self.mosaic_backed_preview:
+            return 0, len(self.tiles)
         return sum(tile.is_connected() for tile in self.tiles.values()), len(self.tiles)
 
-    def set_identity_snapshot(self, people: list[dict]) -> None:
-        by_camera = {}
-        for person in people:
-            by_camera.setdefault(person.get("camera_id"), []).append(person)
-        for camera_id, tile in self.tiles.items():
-            tile.set_identity_rows(by_camera.get(camera_id, []))
-
-    def set_tracked_object_snapshot(self, objects: list[dict], supported: bool) -> None:
-        for camera_id, tile in self.tiles.items():
-            tile.set_tracked_objects(objects, supported)
+    def mosaic_status_text(self) -> str:
+        if not self.mosaic_backed_preview:
+            return ""
+        labels = {
+            "fresh": "DeepStream mosaic frame fresh · individual camera health unknown",
+            "stale": "DeepStream mosaic stale · individual camera health unknown",
+            "invalid": "DeepStream mosaic invalid · individual camera health unknown",
+            "offline": "DeepStream mosaic offline · individual camera health unknown",
+        }
+        return labels.get(self.mosaic_frame_state, "DeepStream mosaic unavailable")
 
     def set_source_mode(self, mode: str) -> None:
         self.source_mode = mode if mode in {"replay", "live"} else "live"
         for tile in self.tiles.values():
             tile.set_source_mode(self.source_mode)
 
-    def set_acceptance_mode(self, enabled: bool) -> None:
-        for tile in self.tiles.values():
-            tile.set_acceptance_mode(enabled)
-
-    def set_acceptance_candidates(self, candidates: list[dict]) -> None:
-        for tile in self.tiles.values():
-            tile.set_acceptance_candidates(candidates)
-
-    def set_acceptance_labels(self, labels: dict[tuple[str, int], str]) -> None:
-        for tile in self.tiles.values():
-            tile.set_acceptance_labels(labels)
-
     def close_readers(self) -> None:
+        if any(tile.video.preview_timing_log is not None for tile in self.tiles.values()):
+            now_ns = time.monotonic_ns()
+            for tile in self.tiles.values():
+                if tile.video.preview_timing_log is not None:
+                    _write_timing_row(tile.video.preview_timing_log,
+                                      tile.paint_telemetry.snapshot(now_ns) | {"final": True})
+        if self.mosaic_preview_window is not None:
+            self.mosaic_preview_window.close()
+            self.mosaic_preview_window = None
+        if self.mosaic_reader_thread is not None:
+            self.mosaic_reader_thread.stop()
+            self.mosaic_reader_thread.join(timeout=2.0)
+            if not self.mosaic_reader_thread.is_alive():
+                self.mosaic_reader_thread = None
+            else:
+                print("mosaic IPC reader did not stop within the bounded close wait", file=sys.stderr)
         for tile in self.tiles.values():
             tile.close_reader()
         if self.preview_notify_notifier is not None:
@@ -1211,3 +1812,19 @@ class CameraWall(QWidget):
         if self.preview_notify_receiver is not None:
             self.preview_notify_receiver.close()
             self.preview_notify_receiver = None
+
+    def open_mosaic_preview(self) -> bool:
+        """Open the optional local DeepStream mosaic IPC view, when enabled."""
+        if self.mosaic_backed_preview or not feature_enabled():
+            return False
+        if self.mosaic_preview_window is None:
+            from services.frontend.app.mosaic_preview import MosaicPreviewDialog
+            self.mosaic_preview_window = MosaicPreviewDialog(self)
+            self.mosaic_preview_window.finished.connect(self._mosaic_preview_closed)
+        self.mosaic_preview_window.show()
+        self.mosaic_preview_window.raise_()
+        self.mosaic_preview_window.activateWindow()
+        return True
+
+    def _mosaic_preview_closed(self, *_args) -> None:
+        self.mosaic_preview_window = None

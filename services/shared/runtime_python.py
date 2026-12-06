@@ -6,16 +6,13 @@ from pathlib import Path
 import subprocess
 
 
-def runtime_python(root: Path, role: str = "full") -> Path:
-    """One default, with explicit fail-closed overrides (never PATH discovery)."""
-    names = {"full": "FULL_STACK_PYTHON", "identity": "MV3DT_OSNET_PYTHON",
-             "kafka": "MV3DT_KAFKA_PYTHON"}
-    if role not in names:
-        raise ValueError(f"unknown runtime role: {role}")
-    value = os.environ.get(names[role]) or os.environ.get("FULL_STACK_PYTHON")
+def runtime_python(root: Path) -> Path:
+    """Resolve the one project interpreter with a fail-closed override."""
+    env_name = "FULL_STACK_PYTHON"
+    value = os.environ.get(env_name)
     python = Path(value) if value else root / ".runtime/full-stack-venv/bin/python"
     if not python.is_absolute():
-        raise ValueError(f"{names[role]} must be an absolute interpreter path")
+        raise ValueError(f"{env_name} must be an absolute interpreter path")
     # Do not resolve away the venv's bin/python symlink before execution.
     if any(part.lower() == "trash" for part in (*python.parts, *python.resolve().parts)):
         raise ValueError("runtime interpreters cannot reside in Trash")
@@ -24,9 +21,9 @@ def runtime_python(root: Path, role: str = "full") -> Path:
     return python
 
 
-def preflight_python(root: Path, role: str = "full") -> Path:
-    python = runtime_python(root, role)
+def preflight_python(root: Path) -> Path:
+    python = runtime_python(root)
     subprocess.run([str(python), "-I", "-B", str(root / "scripts/runtime_foundation.py"),
-                    "check", "--root", str(root), "--role", role],
+                    "check", "--root", str(root)],
                    check=True, stdout=subprocess.DEVNULL)
     return python

@@ -33,36 +33,24 @@ class InterpreterResolutionTest(unittest.TestCase):
         self.clean_env.start()
         self.addCleanup(self.clean_env.stop)
 
-    def test_all_roles_default_to_one_project_python(self):
-        for role in ("full", "identity", "kafka"):
-            self.assertEqual(runtime_python(self.root, role), self.python)
+    def test_one_runtime_role_uses_project_python(self):
+        self.assertEqual(runtime_python(self.root), self.python)
 
     def test_missing_runtime_fails_without_fallback(self):
         self.python.unlink()
         with self.assertRaisesRegex(ValueError, "setup_runtime"):
             runtime_python(self.root)
 
-    def test_full_override_is_used_by_all_roles(self):
+    def test_full_override_is_used(self):
         other = self.root / "override"
         other.symlink_to(self.python)
         with patch.dict(os.environ, FULL_STACK_PYTHON=str(other)):
-            for role in ("full", "identity", "kafka"):
-                self.assertEqual(runtime_python(self.root, role), other)
-
-    def test_identity_override_takes_precedence(self):
-        other = self.root / "identity-python"
-        other.symlink_to(self.python)
-        with patch.dict(os.environ, MV3DT_OSNET_PYTHON=str(other)):
-            self.assertEqual(runtime_python(self.root, "identity"), other)
-            self.assertEqual(runtime_python(self.root, "kafka"), self.python)
+            self.assertEqual(runtime_python(self.root), other)
 
     def test_invalid_override_never_falls_back(self):
         with patch.dict(os.environ, FULL_STACK_PYTHON="python3"):
             with self.assertRaisesRegex(ValueError, "absolute"):
                 runtime_python(self.root)
-        with patch.dict(os.environ, MV3DT_OSNET_PYTHON=str(self.root / "missing")):
-            with self.assertRaisesRegex(ValueError, "missing"):
-                runtime_python(self.root, "identity")
 
     def test_trash_path_and_trash_symlink_are_rejected(self):
         trash = self.root / ".local/share" / "Trash" / "bin/python"
@@ -72,20 +60,21 @@ class InterpreterResolutionTest(unittest.TestCase):
         alias = self.root / "alias"
         alias.symlink_to(trash)
         for value in (trash, alias):
-            with patch.dict(os.environ, MV3DT_OSNET_PYTHON=str(value)):
+            with patch.dict(os.environ, FULL_STACK_PYTHON=str(value)):
                 with self.assertRaisesRegex(ValueError, "Trash"):
-                    runtime_python(self.root, "identity")
+                    runtime_python(self.root)
 
     def test_preflight_uses_isolated_python_and_propagates_failure(self):
         with patch("services.shared.runtime_python.subprocess.run") as run:
-            self.assertEqual(preflight_python(self.root, "identity"), self.python)
+            self.assertEqual(preflight_python(self.root), self.python)
             args = run.call_args.args[0]
             self.assertEqual(args[1], "-I")
-            self.assertEqual(args[-1], "identity")
+            self.assertIn("check", args)
+            self.assertNotIn("--role", args)
             self.assertTrue(run.call_args.kwargs["check"])
             run.side_effect = subprocess.CalledProcessError(1, args)
             with self.assertRaises(subprocess.CalledProcessError):
-                preflight_python(self.root, "identity")
+                preflight_python(self.root)
 
 
 class ShellResolutionTest(InterpreterResolutionTest):
@@ -129,11 +118,12 @@ class ShellResolutionTest(InterpreterResolutionTest):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
 
-    def test_preflight_exit_precedes_camera_processes(self):
-        launcher = (ROOT / "scripts/start_full_live_stack.sh").read_text()
-        self.assertLess(launcher.index('if [[ "${1:-}" == "--preflight" ]]'), launcher.index("mkdir -p"))
-        self.assertNotIn("bootstrap_full_stack_python", launcher)
-        self.assertIn("unset PYTHONHOME PYTHONPATH", launcher)
+    def test_daily_launcher_verifies_native_binary_before_pipeline_start(self):
+        launcher = (ROOT / "scripts/six_camera_live/monitor.sh").read_text()
+        self.assertLess(launcher.index("sha256sum --check"), launcher.index("exec \"$monitor_python\""))
+        self.assertIn("--expected-engine-sha256", launcher)
+        self.assertIn("--authorize-physical-rtsp", launcher)
+        self.assertIn("-m services.gpu.runtime.live_launcher", launcher)
 
 
 class ImportOwnershipTest(unittest.TestCase):
@@ -154,16 +144,16 @@ class ImportOwnershipTest(unittest.TestCase):
 
     def test_missing_gi_or_pyside_import_is_reported(self):
         for name in ("gi", "PySide6"):
-            with patch.dict(foundation.ROLE_MODULES, identity=(name,)), \
+            with patch.object(foundation, "RUNTIME_MODULES", (name,)), \
                  patch.object(foundation.importlib, "import_module", side_effect=ImportError(f"No module named {name}")):
                 with self.assertRaisesRegex(ValueError, name):
-                    foundation.check(self.root, "identity")
+                    foundation.check(self.root)
 
     def test_undeclared_external_module_origin_is_rejected(self):
-        with patch.dict(foundation.ROLE_MODULES, identity=("numpy",)), \
+        with patch.object(foundation, "RUNTIME_MODULES", ("numpy",)), \
              patch.object(foundation.importlib, "import_module", return_value=SimpleNamespace(__file__="/other/venv/numpy/__init__.py")):
             with self.assertRaisesRegex(ValueError, "undeclared dependency origin"):
-                foundation.check(self.root, "identity")
+                foundation.check(self.root)
 
     def test_user_site_is_rejected(self):
         with patch.object(foundation.site, "ENABLE_USER_SITE", True):
@@ -269,22 +259,6 @@ class ImportOwnershipTest(unittest.TestCase):
             self.assertEqual(pip_command[-1], "added==1")
             self.assertIn("--no-deps", pip_command)
             self.assertNotIn("kept==2", pip_command)
-
-    def test_role_worker_failure_precedes_room_pair_camera_setup(self):
-        spec = importlib.util.spec_from_file_location("scripts.dev_room_mv3dt.run_room_pair",
-            ROOT / "scripts/dev_room_mv3dt/run_room_pair.py")
-        runner = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(runner)
-        with patch.object(runner, "preflight_python", side_effect=ValueError("missing OSNet")), \
-             patch.object(runner, "camera_uris") as cameras, \
-             patch.object(runner, "start_monitors") as monitors, \
-             patch.object(runner, "copy_profile") as stage:
-            with self.assertRaisesRegex(ValueError, "missing OSNet"):
-                runner.run("live", 180, True)
-            cameras.assert_not_called()
-            monitors.assert_not_called()
-            stage.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main()

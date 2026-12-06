@@ -17,8 +17,7 @@ def _app():
 
 def _tile():
     _app()
-    tile = CameraTile("CAM-01", "http://127.0.0.1:8101")
-    tile.tracked_object_feed_supported = True
+    tile = CameraTile("CAM-01")
     tile.current_source_frame_num = 100
     tile.current_tracker_frame_num = 100
     tile.current_pts_ns = 123456789
@@ -45,37 +44,27 @@ class _RecordingPainter:
         self.labels.append((self.pen.color(), args[-1]))
 
 
-def test_tracker_box_paints_unknown_without_identity_and_never_duplicates():
+def test_tracker_box_paints_camera_local_nvdcf_id_without_identity_feed():
     tile = _tile()
-    tile.identity_rows = []
     pixmap = QPixmap(256, 144)
     pixmap.fill(QColor("black"))
     tile._draw_overlays(pixmap)
-    assert pixmap.toImage().pixelColor(100, 0) == QColor(255, 210, 40)
-    # The tracked-object feed owns box rendering; identity is text/color
-    # enrichment and is not drawn as a second rectangle.
-    assert tile._matching_identity_row(tile.tracked_objects[0]) is None
+    assert pixmap.toImage().pixelColor(100, 0) == QColor(70, 240, 100)
+    painter = _RecordingPainter()
+    tile._paint_overlays(painter, 256, 144)
+    assert painter.labels == [(QColor(70, 240, 100), "Person · track 42")]
 
 
-def test_identity_enriches_only_same_camera_native_track_and_nearby_frame():
+def test_external_identity_fields_cannot_relabel_a_local_nvdcf_track():
     tile = _tile()
-    tile.identity_rows = [{
-        "camera_id": "CAM-01", "native_track_id": 42,
-        "frame": 100, "application_id": "Person_01",
-    }]
+    tile.tracked_objects[0]["application_id"] = "Person_01"
     pixmap = QPixmap(256, 144)
     pixmap.fill(QColor("black"))
     tile._draw_overlays(pixmap)
-    assert pixmap.toImage().pixelColor(100, 0) == QColor(80, 220, 80)
-
-
-def test_stale_or_wrong_camera_identity_cannot_attach_to_tracker_box():
-    tile = _tile()
-    tile.identity_rows = [
-        {"camera_id": "CAM-04", "native_track_id": 42, "frame": 99, "application_id": "Person_01"},
-        {"camera_id": "CAM-01", "native_track_id": 42, "frame": 103, "application_id": "Person_02"},
-    ]
-    assert tile._matching_identity_row(tile.tracked_objects[0]) is None
+    assert pixmap.toImage().pixelColor(100, 0) == QColor(70, 240, 100)
+    painter = _RecordingPainter()
+    tile._paint_overlays(painter, 256, 144)
+    assert painter.labels == [(QColor(70, 240, 100), "Person · track 42")]
 
 
 def test_tracker_box_requires_exact_current_pts():
@@ -87,19 +76,16 @@ def test_tracker_box_requires_exact_current_pts():
     assert pixmap.toImage().pixelColor(100, 0) == QColor("black")
 
 
-def test_identity_without_canonical_object_does_not_create_a_box():
-    tile = CameraTile("CAM-01", "http://127.0.0.1:8101")
+def test_external_identity_metadata_without_native_object_does_not_create_a_box():
+    tile = CameraTile("CAM-01")
     tile.current_source_frame_num = 100
     tile.current_pts_ns = 123456789
-    tile.set_identity_rows([{
-        "camera_id": "CAM-01", "frame": 100, "native_track_id": 42,
-        "bbox": [0, 0, 2560, 1440], "application_id": "Person_01",
-    }])
     tile.tracked_objects = []
     pixmap = QPixmap(256, 144)
     pixmap.fill(QColor("black"))
     tile._draw_overlays(pixmap)
     assert pixmap.toImage().pixelColor(100, 0) == QColor("black")
+    assert not hasattr(tile, "set_identity_rows")
 
 
 def test_diagnostic_overlay_labels_same_frame_detector_and_active_track():
@@ -190,7 +176,7 @@ def test_cam02_mux_space_box_maps_to_matching_960x540_preview_pixels():
     pixmap.fill(QColor("black"))
     tile._draw_overlays(pixmap)
     image = pixmap.toImage()
-    assert image.pixelColor(473, 398) == QColor(255, 210, 40)
+    assert image.pixelColor(473, 398) == QColor(70, 240, 100)
 
 
 def test_pipeline_box_missing_mux_extent_is_not_painted_at_native_scale():

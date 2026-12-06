@@ -1,3 +1,5 @@
+> **Retired historical procedure (2026-11-10):** This compatibility gate and the `scripts/run_six_camera_freeze_gate.sh` commands below are decommissioned and unsupported. The command examples are retained only as historical evidence. Use `scripts/six_camera_live/monitor.sh` for the supported daily application and its separate current validators for authorized testing.
+
 # Six-camera freeze compatibility gate
 
 This gate reuses the validated six-camera DeepStream 9.1 transport/decode/mux

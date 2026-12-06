@@ -323,14 +323,14 @@ def _camera_wall_environment(*, fullscreen_sequence_output: Path | None = None,
     env.pop("V11_UI_FULLSCREEN_SEQUENCE_OUTPUT", None)
     env.pop("V11_UI_FULLSCREEN_CAPTURE_MODE", None)
     env.pop("V11_UI_MOSAIC_PIXEL_PROVENANCE", None)
-    env.pop("MV3DT_PREVIEW_LATENCY_LOG", None)
+    env.pop("CAMERA_WALL_PREVIEW_LATENCY_LOG", None)
     if fullscreen_sequence_output is not None:
         env["V11_UI_FULLSCREEN_SEQUENCE_OUTPUT"] = str(fullscreen_sequence_output)
         env["V11_UI_FULLSCREEN_CAPTURE_MODE"] = "qt-widget"
     if pixel_provenance:
         env["V11_UI_MOSAIC_PIXEL_PROVENANCE"] = "1"
     if preview_latency_log_path is not None:
-        env["MV3DT_PREVIEW_LATENCY_LOG"] = str(preview_latency_log_path)
+        env["CAMERA_WALL_PREVIEW_LATENCY_LOG"] = str(preview_latency_log_path)
     if not env.get("SURVEILLANCE_API_TOKEN", "").strip():
         # The mosaic video is local IPC and does not need API/ML access. If no
         # backend token is configured, keep this UI process local-only instead
@@ -443,12 +443,21 @@ class ChildOutputDiagnostics:
         "not-negotiated", "internal data stream error",
     )
     _SEVERITY = re.compile(r"\b(?:ERROR|CRITICAL|FATAL)\b")
+    _GST_SOURCE_SEVERITY = re.compile(
+        r"\b(?P<severity>ERROR|WARNING|CRITICAL|FATAL) from "
+        r"(?P<element>[A-Za-z0-9_.-]+)\s*:"
+    )
+    _CANONICAL_SOURCE_ELEMENT = re.compile(r"\bsrc_elem_?(?P<source_id>[0-5])\b")
+    _SOURCE_ID_FIELD = re.compile(r"\bsource_id\s*[:=]\s*(?P<source_id>[0-5])\b")
 
     def __init__(self, *, max_tail: int = 64, max_events: int = 48,
                  max_errors: int = 16, max_rtsp_events: int = 64,
                  max_pixel_provenance_events: int = 12,
                  max_pixel_provenance_line_chars: int = 32768,
-                 max_line_chars: int = 1200) -> None:
+                 max_line_chars: int = 1200,
+                 source_stall_diagnostics: bool = False,
+                 max_source_progress_samples: int = 720,
+                 max_source_events: int = 128) -> None:
         self.null_started = threading.Event()
         self.null_completed = threading.Event()
         self._lock = threading.Lock()
@@ -468,6 +477,183 @@ class ChildOutputDiagnostics:
         self._max_line_chars = max_line_chars
         self._pending_error: dict | None = None
         self._pending_context = 0
+        self._source_stall_diagnostics_enabled = bool(source_stall_diagnostics)
+        self._source_progress_capacity = max(0, int(max_source_progress_samples))
+        self._source_event_capacity = max(0, int(max_source_events))
+        self._source_progress_samples = deque()
+        self._source_events = deque()
+        self._source_progress_total = 0
+        self._source_progress_dropped = 0
+        self._source_events_total = 0
+        self._source_events_dropped = 0
+        self._source_guard_failure: dict | None = None
+
+    @staticmethod
+    def _valid_source_id(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 6
+
+    def _append_source_event(self, event: dict) -> None:
+        if self._source_event_capacity == 0:
+            self._source_events_dropped += 1
+            return
+        if len(self._source_events) >= self._source_event_capacity:
+            self._source_events.popleft()
+            self._source_events_dropped += 1
+        self._source_events.append(event)
+
+    def _observe_source_diagnostic(self, line: str) -> None:
+        """Retain bounded numeric progress/event classes, never log text or URIs."""
+        host_ns = time.monotonic_ns()
+        if line.startswith("SIX_PROGRESS "):
+            try:
+                sample = json.loads(line.partition(" ")[2])
+            except (TypeError, json.JSONDecodeError):
+                return
+            if not isinstance(sample, dict):
+                return
+            source_id = sample.get("source_id")
+            expected_camera = (f"CAM-{source_id + 1:02d}"
+                               if self._valid_source_id(source_id) else None)
+            stages = sample.get("stages")
+            if (expected_camera is None or sample.get("camera_id") != expected_camera
+                    or not isinstance(stages, list) or len(stages) < 4
+                    or not all(isinstance(stages[index], dict) for index in (0, 3))):
+                return
+            decode, tracker = stages[0], stages[3]
+            fields = (
+                sample.get("monotonic_ns"), sample.get("source_generation"),
+                decode.get("count"), decode.get("last_ns"), decode.get("pts"),
+                tracker.get("count"), tracker.get("last_ns"), tracker.get("pts"),
+            )
+            if not all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                       for value in fields):
+                return
+            row = {
+                "host_receipt_monotonic_ns": host_ns,
+                "native_monotonic_ns": fields[0],
+                "source_id": source_id,
+                "camera_id": expected_camera,
+                "source_generation": fields[1],
+                "decode_count": fields[2],
+                "decode_last_ns": fields[3],
+                "decode_pts": fields[4],
+                "tracker_count": fields[5],
+                "tracker_last_ns": fields[6],
+                "tracker_pts": fields[7],
+            }
+            with self._lock:
+                self._source_progress_total += 1
+                if self._source_progress_capacity == 0:
+                    self._source_progress_dropped += 1
+                else:
+                    if len(self._source_progress_samples) >= self._source_progress_capacity:
+                        self._source_progress_samples.popleft()
+                        self._source_progress_dropped += 1
+                    self._source_progress_samples.append(row)
+            return
+
+        event = None
+        source_id = None
+        source_generation = None
+        native_ns = None
+        severity = None
+        condition = None
+        if line.startswith("SIX_SOURCE_STATE ") or line.startswith("SIX_SOURCE_EVENT "):
+            prefix, _, payload = line.partition(" ")
+            try:
+                record = json.loads(payload)
+            except (TypeError, json.JSONDecodeError):
+                return
+            if not isinstance(record, dict) or not self._valid_source_id(record.get("source_id")):
+                return
+            source_id = record["source_id"]
+            generation = record.get("source_generation")
+            if isinstance(generation, int) and not isinstance(generation, bool) and generation >= 0:
+                source_generation = generation
+            native_ns = record.get("monotonic_ns")
+            if (not isinstance(native_ns, int) or isinstance(native_ns, bool)
+                    or native_ns < 0):
+                native_ns = None
+            if prefix == "SIX_SOURCE_STATE":
+                state = record.get("state")
+                if state not in {"online", "reconnecting", "offline"}:
+                    return
+                event = f"source_{state}"
+            else:
+                kind = record.get("event")
+                if kind not in {"warning", "error", "eos", "timeout",
+                                "reconnecting", "reconnect_attempt_exceeded"}:
+                    return
+                event = f"source_{kind}"
+                severity_value = record.get("severity")
+                if severity_value in {"warning", "error"}:
+                    severity = severity_value
+        else:
+            lowered = line.lower()
+            severity_match = self._GST_SOURCE_SEVERITY.search(line)
+            if severity_match:
+                severity = severity_match.group("severity").lower()
+            source_match = self._SOURCE_ID_FIELD.search(line)
+            if source_match:
+                source_id = int(source_match.group("source_id"))
+            else:
+                if severity_match:
+                    element_match = self._CANONICAL_SOURCE_ELEMENT.search(
+                        severity_match.group("element"))
+                    if element_match:
+                        source_id = int(element_match.group("source_id"))
+            if ("reconnect attempt exceeded" in lowered
+                    or "reconnection attempts exceeded" in lowered):
+                event = "reconnect_attempt_exceeded"
+                condition = "attempts_exceeded"
+            elif "timed out" in lowered or "timeout" in lowered:
+                event = "timeout"
+                condition = "gstreamer_timeout" if severity else "timeout"
+            elif "received eos" in lowered or "gst_message_eos" in lowered:
+                event = "eos"
+                condition = "end_of_stream"
+            else:
+                if severity_match:
+                    event = f"gstreamer_{severity_match.group('severity').lower()}"
+        if event is not None:
+            with self._lock:
+                self._source_events_total += 1
+                self._append_source_event({
+                    "event": event,
+                    "source_id": source_id,
+                    "source_generation": source_generation,
+                    "severity": severity,
+                    "condition": condition,
+                    "native_monotonic_ns": native_ns,
+                    # Native bus text has no timestamp in this build; this marks
+                    # host receipt, not the exact time the GStreamer event arose.
+                    "host_receipt_monotonic_ns": host_ns,
+                })
+
+    def record_source_guard_failure(self, snapshot: dict) -> None:
+        """Capture the unchanged guard decision and numeric source state."""
+        if not self._source_stall_diagnostics_enabled:
+            return
+        safe_fields = (
+            "native_monotonic_ns", "received_age_seconds", "decode_count",
+            "tracker_count", "decode_fps", "tracker_fps", "stage_age_seconds",
+            "consecutive_good",
+        )
+        cameras = snapshot.get("camera_progress", {})
+        safe_cameras = {
+            camera_id: {key: values.get(key) for key in safe_fields}
+            for camera_id, values in cameras.items()
+            if isinstance(camera_id, str) and camera_id.startswith("CAM-")
+            and isinstance(values, dict)
+        }
+        with self._lock:
+            self._source_guard_failure = {
+                "host_monotonic_ns": time.monotonic_ns(),
+                "ready": bool(snapshot.get("ready")),
+                "fresh": bool(snapshot.get("fresh")),
+                "guard_thresholds": snapshot.get("guard_thresholds", {}),
+                "camera_progress": safe_cameras,
+            }
 
     def ingest(self, sanitized_line: str) -> None:
         raw_line = sanitized_line.rstrip("\r\n")
@@ -497,6 +683,8 @@ class ChildOutputDiagnostics:
             self.null_started.set()
         if "SIX_SHUTDOWN event=pipeline_null_observed" in line:
             self.null_completed.set()
+        if self._source_stall_diagnostics_enabled:
+            self._observe_source_diagnostic(line)
         lowered = line.lower()
         with self._lock:
             self._tail.append(line)
@@ -527,7 +715,7 @@ class ChildOutputDiagnostics:
                 if self._pending_context == 0:
                     self._pending_error = None
 
-    def snapshot(self) -> dict[str, list]:
+    def snapshot(self) -> dict:
         with self._lock:
             return {
                 "recent_child_output": list(self._tail),
@@ -542,6 +730,16 @@ class ChildOutputDiagnostics:
                 "mosaic_pixel_provenance_events_observed": self._pixel_provenance_total,
                 "mosaic_pixel_provenance_events_dropped": self._pixel_provenance_dropped,
                 "mosaic_pixel_provenance_summary": self._pixel_provenance_summary,
+                "source_stall_diagnostics": {
+                    "enabled": self._source_stall_diagnostics_enabled,
+                    "progress_samples": list(self._source_progress_samples),
+                    "progress_samples_observed": self._source_progress_total,
+                    "progress_samples_dropped": self._source_progress_dropped,
+                    "events": list(self._source_events),
+                    "events_observed": self._source_events_total,
+                    "events_dropped": self._source_events_dropped,
+                    "guard_failure": self._source_guard_failure,
+                },
                 "gstreamer_errors": [
                     {"message": item["message"],
                      "following_lines": list(item["following_lines"])}
@@ -1324,6 +1522,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="opt in to host-owned ML IPC publication from a telemetry-capable mosaic viewer")
     parser.add_argument("--measure-latency", action="store_true",
                         help="opt in to bounded DeepStream, mosaic IPC and Qt paint latency evidence")
+    parser.add_argument("--source-stall-diagnostics", action="store_true",
+                        help="retain bounded source counters and timestamped GStreamer events in failure diagnostics")
     parser.add_argument("--verify-fullscreen", action="store_true",
                         help="preflight and select the existing sequential fullscreen verifier UI")
     parser.add_argument("--fullscreen-camera", dest="fullscreen_cameras", action="append",
@@ -1377,6 +1577,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--measure-latency requires --run --monitor --mosaic-preview and --publish-ml-telemetry")
     if args.measure_latency and (args.duration is None or not 32 <= args.duration <= 120):
         parser.error("--measure-latency requires an explicit total duration from 32 to 120 seconds")
+    if args.source_stall_diagnostics and not args.run:
+        parser.error("--source-stall-diagnostics requires --run")
     if not 1 <= args.duration <= 600:
         parser.error("--duration must be between 1 and 600 seconds")
     bounded_run = not args.monitor or bounded_monitor
@@ -1398,7 +1600,8 @@ def main(argv: list[str] | None = None) -> int:
     camera_ownership = None
     mosaic_slot = None
     fullscreen_slot = None
-    diagnostics = ChildOutputDiagnostics()
+    diagnostics = ChildOutputDiagnostics(
+        source_stall_diagnostics=args.source_stall_diagnostics)
     latency_collector = LatencyRunCollector() if args.measure_latency else None
     latency_output_dir: Path | None = None
     latency_qt_log_path: Path | None = None
@@ -1658,8 +1861,10 @@ def main(argv: list[str] | None = None) -> int:
                     "live viewer exited before bounded observation ended; "
                     f"docker_run_exit_code={exit_code}"
                 )
-            if not monitor.snapshot()["ready"]:
+            monitor_snapshot = monitor.snapshot()
+            if not monitor_snapshot["ready"]:
                 if ready_once:
+                    diagnostics.record_source_guard_failure(monitor_snapshot)
                     raise RuntimeError("one or more DeepStream source FPS streams stalled or became unmeasurable")
             elif not ready_once:
                 ready_once = True

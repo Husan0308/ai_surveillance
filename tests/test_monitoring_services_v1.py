@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -80,16 +78,12 @@ def written_snapshot(tmp_path: Path) -> dict:
     return MonitoringTelemetryReader(path).read()
 
 
-def test_ml_health_and_monitoring_endpoint_are_telemetry_only(tmp_path: Path, monkeypatch) -> None:
+def test_ml_health_is_telemetry_only_and_legacy_data_routes_are_retired(tmp_path: Path, monkeypatch) -> None:
     import services.ml_service.app.main as ml_main
 
     path = tmp_path / "telemetry.json"
     MonitoringTelemetryWriter(path).publish(live_payload())
     monkeypatch.setattr(ml_main, "telemetry", MonitoringTelemetryReader(path))
-    monkeypatch.setattr(
-        ml_main.room_pair_state, "readiness",
-        lambda: {"status": "ready", "ready": True},
-    )
     with TestClient(ml_main.app) as client:
         health = client.get("/health").json()
         assert {key: health[key] for key in (
@@ -101,15 +95,14 @@ def test_ml_health_and_monitoring_endpoint_are_telemetry_only(tmp_path: Path, mo
             "camera_count": 6,
             "online_camera_count": 6,
         }
-        assert "room_pair_readiness" in health
         assert health["process_status"] == "running"
         assert health["analytics_status"] == "ready"
         assert health["six_camera_readiness"] == "ready"
         assert len(health["cameras"]) == 6
-        response = client.get("/api/v1/monitoring/snapshot")
-        assert response.status_code == 200
-        assert response.json()["runtime"]["rtsp_source_count"] == 6
-        assert client.get("/video/CAM-01").status_code == 503
+        assert client.get("/api/v1/monitoring/snapshot").status_code == 404
+        assert client.get("/cameras").status_code == 404
+        assert client.get("/api/v1/tracked-objects").status_code == 404
+        assert client.get("/video/CAM-01").status_code == 404
 
 
 def test_ml_process_stays_healthy_when_one_camera_stage_is_offline(tmp_path: Path, monkeypatch) -> None:
@@ -164,57 +157,45 @@ class FakeMLClient:
         self.error = error
         self.calls = 0
 
-    async def monitoring_snapshot(self) -> dict:
-        self.calls += 1
-        if self.error:
-            raise MLServiceUnavailable(self.error)
-        result = json.loads(json.dumps(self.payload))
-        result["sequence"] += self.calls
-        result["generated_monotonic_ns"] = time.monotonic_ns()
-        result["generated_epoch_ms"] = time.time_ns() // 1_000_000
-        return result
-
-    async def tracked_objects(self) -> dict:
-        if self.error:
-            raise MLServiceUnavailable(self.error)
-        return {"status": "fresh", "supported": True, "tracked_objects": []}
-
     async def close(self) -> None:
         return None
 
+    async def health(self) -> dict:
+        if self.error:
+            raise MLServiceUnavailable(self.error)
+        if self.payload and "runtime" in self.payload:
+            runtime = self.payload.get("runtime", {})
+            return {"six_camera_readiness": "ready" if runtime.get("six_camera_ready") else "not_ready"}
+        return self.payload or {}
 
-def test_api_proxy_websocket_latest_payload_and_clean_disconnect(tmp_path: Path) -> None:
+
+def test_api_health_proxy_and_retired_analytics_routes(tmp_path: Path) -> None:
     import services.api_service.app.main as api_main
 
     snapshot = written_snapshot(tmp_path)
     with TestClient(api_main.app) as client:
         fake = FakeMLClient(snapshot)
         client.app.state.ml_client = fake
-        response = client.get("/api/v1/monitoring/snapshot")
+        response = client.get("/api/v1/ml/health")
         assert response.status_code == 200
-        assert len(response.json()["cameras"]) == 6
-        tracked = client.get("/api/v1/tracked-objects")
-        assert tracked.status_code == 200 and tracked.json()["supported"] is True
-        sequences = []
-        with client.websocket_connect("/ws/v1/monitoring") as websocket:
-            for _ in range(5):
-                message = websocket.receive_json()
-                assert [row["camera_id"] for row in message["cameras"]] == list(DEFAULT_CAMERA_IDS)
-                assert "image" not in json.dumps(message).lower()
-                sequences.append(message["sequence"])
-        assert sequences == sorted(sequences)
-        assert len(set(sequences)) == 5
+        assert response.json()["six_camera_readiness"] == "ready"
+        assert client.get("/health").json()["ml_accessible"] is True
+        assert client.get("/api/v1/cameras").status_code == 404
+        assert client.get("/api/v1/monitoring/snapshot").status_code == 404
+        assert client.get("/api/v1/tracked-objects").status_code == 404
+        assert client.get("/api/v1/room-pair/identity").status_code == 404
+        assert client.get("/api/v1/room-pair/metrics").status_code == 404
+        assert client.get("/api/v1/room-pair/acceptance-candidates").status_code == 404
+        assert client.get("/ws/v1/monitoring").status_code == 404
 
 
-def test_api_returns_degraded_contract_when_ml_temporarily_unavailable() -> None:
+def test_api_health_reports_unavailable_ml_without_false_readiness() -> None:
     import services.api_service.app.main as api_main
 
     with TestClient(api_main.app) as client:
         client.app.state.ml_client = FakeMLClient(error="connection refused")
-        response = client.get("/api/v1/monitoring/snapshot")
-        assert response.status_code == 200
-        assert response.json()["runtime"]["status"] == "degraded"
-        with client.websocket_connect("/ws/v1/monitoring") as websocket:
-            message = websocket.receive_json()
-            assert message["runtime"]["status"] == "degraded"
-            assert all(not row["online"] for row in message["cameras"])
+        health = client.get("/health").json()
+        assert health["ml_accessible"] is False
+        assert health["six_camera_readiness"] == "unknown"
+        response = client.get("/api/v1/ml/health")
+        assert response.status_code == 503

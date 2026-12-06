@@ -7,12 +7,16 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QMainWindow, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QMainWindow, QPushButton, QVBoxLayout, QWidget
 
 from services.frontend.app.api_client import ApiClient
 from services.frontend.app.camera_wall import CameraWall, _write_timing_row
-from services.frontend.app.room_pair_panel import RoomPairPanel
 from services.frontend.app.config import effective_frame_refresh_interval_ms, load_settings
+from services.camera_v11.mosaic_preview_ipc_v1 import (
+    MOSAIC_PREVIEW_PATH,
+    feature_enabled,
+    wall_feature_enabled,
+)
 
 
 ALL_CAMERAS = tuple(f"CAM-{index:02d}" for index in range(1, 7))
@@ -28,28 +32,34 @@ class MainWindow(QMainWindow):
         self.api_status = QLabel("API: checking...")
         self.ml_status = QLabel("ML: checking...")
         self.camera_count = QLabel("Camera wall: checking...")
-        self.dev_room_status = QLabel("Local tracker: checking...")
+        self.tracking_status = QLabel("Track IDs: local NvDCF")
+
+        self.mosaic_wall_enabled = wall_feature_enabled()
+        self.camera_wall = CameraWall(
+            mosaic_backed_preview=self.mosaic_wall_enabled,
+            mosaic_preview_path=os.getenv("V11_UI_MOSAIC_PREVIEW_PATH", MOSAIC_PREVIEW_PATH),
+        )
+        self.camera_wall.set_cameras(list(ALL_CAMERAS))
 
         status_row = QHBoxLayout()
         status_row.addWidget(self.api_status)
         status_row.addWidget(self.ml_status)
         status_row.addWidget(self.camera_count)
-        status_row.addWidget(self.dev_room_status)
+        status_row.addWidget(self.tracking_status)
+        # Keep the legacy standalone mosaic dialog available for its old
+        # opt-in mode, but never create a second reader in mosaic-backed wall
+        # mode.
+        if feature_enabled() and not self.mosaic_wall_enabled:
+            self.mosaic_preview_button = QPushButton("DeepStream mosaic")
+            self.mosaic_preview_button.clicked.connect(
+                lambda: self.camera_wall.open_mosaic_preview()
+            )
+            status_row.addWidget(self.mosaic_preview_button)
         status_row.addStretch(1)
-
-        self.camera_wall = CameraWall(ml_video_base_url=self.settings.ml_video_base_url)
-        self.camera_wall.set_cameras(list(ALL_CAMERAS))
-        self.room_pair_panel = RoomPairPanel()
-
-        content = QHBoxLayout()
-        content.setContentsMargins(0, 0, 0, 0)
-        content.setSpacing(8)
-        content.addWidget(self.camera_wall, 3)
-        content.addWidget(self.room_pair_panel, 1)
 
         layout = QVBoxLayout()
         layout.addLayout(status_row)
-        layout.addLayout(content, 1)
+        layout.addWidget(self.camera_wall, 1)
         container = QWidget()
         container.setLayout(layout)
         self.setCentralWidget(container)
@@ -57,23 +67,17 @@ class MainWindow(QMainWindow):
         self.api = ApiClient(self.settings.api_base_url, self)
         self.api.api_health_received.connect(self._on_api_health)
         self.api.ml_health_received.connect(self._on_ml_health)
-        self.api.cameras_received.connect(self._on_cameras)
-        self.api.room_pair_received.connect(self._on_room_pair)
-        self.api.acceptance_candidates_received.connect(self._on_acceptance_candidates)
         self.api.request_failed.connect(self._on_request_failed)
 
-        self.acceptance_mode_enabled = False
         self._frame_tick_previous_ns = 0
         self._api_refresh_tick_count = 0
-        refresh_log = os.getenv("MV3DT_UI_REFRESH_DIAGNOSTICS_LOG")
+        refresh_log = os.getenv("CAMERA_WALL_REFRESH_DIAGNOSTICS_LOG")
         self._refresh_diagnostics_path = Path(refresh_log) if refresh_log else None
-        self.room_pair_panel.acceptance_mode_changed.connect(self._on_acceptance_mode_changed)
-        self.room_pair_panel.acceptance_candidates_requested.connect(self._on_acceptance_mode_changed)
-        self.room_pair_panel.acceptance_start_requested.connect(self._start_acceptance_subtest)
-        self.room_pair_panel.acceptance_candidates_changed.connect(self.camera_wall.set_acceptance_candidates)
-        self.room_pair_panel.acceptance_labels_changed.connect(self.camera_wall.set_acceptance_labels)
-        self.camera_wall.acceptance_bbox_selected.connect(self.room_pair_panel.handle_acceptance_bbox_selected)
-
+        heartbeat_log = os.getenv("CAMERA_WALL_HEARTBEAT_LOG")
+        self._heartbeat_path = Path(heartbeat_log) if heartbeat_log else None
+        self._heartbeat_last_ns = 0
+        self._heartbeat_ticks = 0
+        self._heartbeat_max_gap_ns = 0
         self.api_timer = QTimer(self)
         self.api_timer.setInterval(self.settings.refresh_interval_ms)
         self.api_timer.timeout.connect(self._refresh_api)
@@ -89,31 +93,11 @@ class MainWindow(QMainWindow):
         self.frame_timer.timeout.connect(self._refresh_frames)
         self.frame_timer.start()
 
-        self.api.refresh_all()
+        self.api.refresh_health()
 
     def _refresh_api(self) -> None:
         self._api_refresh_tick_count += 1
-        self.api.refresh_all(self.acceptance_mode_enabled)
-
-    def _on_acceptance_mode_changed(self, enabled: bool) -> None:
-        self.acceptance_mode_enabled = bool(enabled)
-        self.camera_wall.set_acceptance_mode(self.acceptance_mode_enabled)
-
-    def _on_acceptance_candidates(self, payload: dict) -> None:
-        self.room_pair_panel.update_acceptance_candidates(payload)
-
-    def _start_acceptance_subtest(self) -> None:
-        required = ("CAM-01", "CAM-04")
-        unhealthy = [
-            camera_id for camera_id in required
-            if camera_id not in self.camera_wall.tiles or not self.camera_wall.tiles[camera_id].is_connected()
-        ]
-        if unhealthy:
-            self.room_pair_panel.acceptance_status.setText(
-                "Acceptance timer not started: waiting for live preview from " + ", ".join(unhealthy)
-            )
-            return
-        self.room_pair_panel.start_subtest()
+        self.api.refresh_health()
 
     def _refresh_frames(self) -> None:
         tick_start = time.monotonic_ns()
@@ -121,9 +105,29 @@ class MainWindow(QMainWindow):
         actual_gap_ns = tick_start - self._frame_tick_previous_ns if self._frame_tick_previous_ns else None
         event_loop_lateness_ns = max(0, actual_gap_ns - interval_ns) if actual_gap_ns is not None else 0
         camera_metrics = self.camera_wall.refresh_frames()
-        online, total = self.camera_wall.connection_counts()
-        self.camera_count.setText(f"Camera wall: {online}/{total}")
+        self._heartbeat_ticks += 1
+        if self._frame_tick_previous_ns:
+            self._heartbeat_max_gap_ns = max(
+                self._heartbeat_max_gap_ns, tick_start - self._frame_tick_previous_ns)
+        if self.mosaic_wall_enabled:
+            self.camera_count.setText(self.camera_wall.mosaic_status_text())
+        else:
+            online, total = self.camera_wall.connection_counts()
+            self.camera_count.setText(f"Camera wall: {online}/{total}")
         tick_end = time.monotonic_ns()
+        if (self._heartbeat_path is not None and
+                (self._heartbeat_last_ns == 0 or tick_end - self._heartbeat_last_ns >= 60_000_000_000)):
+            _write_timing_row(self._heartbeat_path, {
+                "type": "qt_ui_heartbeat",
+                "heartbeat_monotonic_ns": tick_end,
+                "event_loop_tick_count": self._heartbeat_ticks,
+                "max_frame_tick_gap_ns": self._heartbeat_max_gap_ns,
+                "per_camera": camera_metrics.get("cameras", {}),
+                "clock_domain": "CLOCK_MONOTONIC",
+            })
+            self._heartbeat_last_ns = tick_end
+            self._heartbeat_ticks = 0
+            self._heartbeat_max_gap_ns = 0
         if self._refresh_diagnostics_path is not None:
             _write_timing_row(self._refresh_diagnostics_path, {
                 "type": "ui_refresh_tick",
@@ -154,35 +158,11 @@ class MainWindow(QMainWindow):
         status = data.get("status", "unknown")
         self.ml_status.setText(f"ML: {status}")
 
-    def _on_cameras(self, data: dict) -> None:
-        cameras = data.get("cameras", [])
-        camera_ids = [str(camera.get("camera_id", "unknown")) for camera in cameras]
-        # API camera registry status is not the V11 preview transport status.
-        # The wall header is updated from frames actually displayed below.
-        ordered_camera_ids = [camera_id for camera_id in ALL_CAMERAS if camera_id in camera_ids]
-        self.camera_wall.set_cameras(ordered_camera_ids or list(ALL_CAMERAS))
-
-    def _on_room_pair(self, data: dict) -> None:
-        self.room_pair_panel.update_snapshot(data)
-        readiness = data.get("readiness", {})
-        self.dev_room_status.setText("Global identity: disabled · local tracker active"
-                                    if readiness.get("status") == "disabled"
-                                    else "Global identity: ready" if readiness.get("ready")
-                                    else "Global identity: warming")
-        self.camera_wall.set_source_mode(str(data.get("source_mode", "live")))
-        self.camera_wall.set_identity_snapshot(data.get("people", []))
-        self.camera_wall.set_tracked_object_snapshot(
-            data.get("tracked_objects", []),
-            bool(data.get("tracked_object_feed_available", False)),
-        )
-
     def _on_request_failed(self, request_name: str, reason: str) -> None:
         if request_name == "api_health":
             self.api_status.setText(f"API: unavailable ({reason})")
         elif request_name == "ml_health":
             self.ml_status.setText(f"ML: unavailable ({reason})")
-        elif request_name == "cameras":
-            self.camera_count.setText(f"Cameras: unavailable ({reason})")
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.camera_wall.close_readers()

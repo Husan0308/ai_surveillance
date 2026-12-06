@@ -27,6 +27,9 @@ class Camera:
     uri: str
     username: str
     password: str
+    latency_ms: int | None = None
+    low_latency_mode: bool = False
+    extra_surfaces: int | None = None
 
 
 def camera_uri(camera: Camera, expected_channel: int) -> tuple[str, str, int]:
@@ -101,7 +104,7 @@ def validate_model_files(config_text: str, models_root: Path) -> dict[str, Path]
     return result
 
 
-def build_app_config(cameras: list[Camera]) -> tuple[str, dict[str, object]]:
+def build_app_config(cameras: list[Camera], *, mosaic_preview: bool = False) -> tuple[str, dict[str, object]]:
     if len(cameras) != 6 or tuple(c.camera_id for c in cameras) != CAMERAS:
         raise ValueError("six sources must map to CAM-01..CAM-06 in order")
     uris = []
@@ -113,18 +116,37 @@ def build_app_config(cameras: list[Camera]) -> tuple[str, dict[str, object]]:
     if len(endpoints) != 1:
         raise ValueError("expected one explicitly reviewed NVR endpoint")
 
+    # The optional six-camera mosaic gives each 16:9 source an exact 640x360
+    # tile. Keep the canonical/default tiled output at its existing dimensions.
+    tiled_width = 1920
+    tiled_height = 720 if mosaic_preview else 1080
+
     lines = [
         "[application]", "enable-perf-measurement=1",
         "perf-measurement-interval-sec=5", "",
         "[tiled-display]", "enable=1", "rows=2", "columns=3",
-        "width=1920", "height=1080", "gpu-id=0", "",
+        f"width={tiled_width}", f"height={tiled_height}", "gpu-id=0", "",
     ]
     for index, uri in enumerate(uris):
+        camera = cameras[index]
+        latency_ms = 100 if camera.latency_ms is None else int(camera.latency_ms)
+        extra_surfaces = 4 if camera.extra_surfaces is None else int(camera.extra_surfaces)
+        if latency_ms < 1:
+            raise ValueError(f"{camera.camera_id}: RTSP latency must be >= 1 ms")
+        if not 0 <= extra_surfaces <= 24:
+            raise ValueError(f"{camera.camera_id}: decoder extra surfaces must be 0..24")
         lines.extend([
             f"[source{index}]", "enable=1", "type=4",
-            f"uri={uri}", "gpu-id=0", "select-rtp-protocol=4",
+            f"uri={uri}", f"camera-id={index + 1}",
+            "gpu-id=0", "select-rtp-protocol=4",
+            f"latency={latency_ms}", "drop-on-latency=1",
+            # deepstream-app's [sourceN] parser names this setting
+            # low-latency-decode. It maps to NvDsSourceConfig.low_latency_mode
+            # and then to nvurisrcbin/nvv4l2decoder's low-latency-mode property.
+            f"low-latency-decode={int(camera.low_latency_mode)}",
+            f"num-extra-surfaces={extra_surfaces}",
             "rtsp-reconnect-interval-sec=10", "rtsp-reconnect-attempts=3",
-            "num-extra-surfaces=8", "",
+            "",
         ])
     lines.extend([
         "[streammux]", "gpu-id=0", "batch-size=6", "live-source=1",
@@ -133,11 +155,15 @@ def build_app_config(cameras: list[Camera]) -> tuple[str, dict[str, object]]:
         "[primary-gie]", "enable=1", "gpu-id=0",
         "config-file=/run/live/infer.txt", "",
         "[tracker]", "enable=1", "gpu-id=0",
+        "display-tracking-id=1",
         "tracker-width=960", "tracker-height=544",
         f"ll-lib-file={TRACKER_LIB}", f"ll-config-file={TRACKER_CFG}", "",
         "[osd]", "enable=1", "gpu-id=0", "border-width=2",
-        "text-size=12", "display-text=1", "",
-        "[sink0]", "enable=1", "type=2", "sync=0", "qos=0",
+        "text-size=12", "display-text=1", "display-bbox=1", "font=Serif",
+        "text-color=1;1;1;1", "text-bg-color=0;0;0;1", "",
+        # The normal path keeps the existing EGL sink. The opt-in instrumented
+        # viewer uses DeepStream's fakesink after its own post-OSD tee branch.
+        "[sink0]", "enable=1", f"type={1 if mosaic_preview else 2}", "sync=0", "qos=0",
         "gpu-id=0", "",
         "[tests]", "file-loop=0", "",
     ])
@@ -148,9 +174,10 @@ def build_app_config(cameras: list[Camera]) -> tuple[str, dict[str, object]]:
         "source_indices": list(range(6)),
         "nvr_host": next(iter(endpoints))[0],
         "nvr_port": next(iter(endpoints))[1],
-        "layout": {"rows": 2, "columns": 3, "width": 1920, "height": 1080},
+        "layout": {"rows": 2, "columns": 3,
+                   "width": tiled_width, "height": tiled_height},
         "model": "PeopleNet 2.6.3 FP16 / Person-only / batch 6",
         "tracker": "NVIDIA stock NvDCF",
-        "network": "requires independently verified six-camera egress policy",
+        "network": "existing Docker bridge; host firewall is not modified",
     }
     return "\n".join(lines), manifest

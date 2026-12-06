@@ -50,11 +50,14 @@ case "${1:-}" in
     if [[ -z "${XAUTHORITY:-}" && -r "$monitor_xauthority" ]]; then
       export XAUTHORITY="$monitor_xauthority"
     fi
-    monitor_viewer="$monitor_root/.runtime/deepstream-rtsp-pause-suppression-reporting-20261030-r1/sources/apps/sample_apps/deepstream-app/deepstream-app"
+    # Local six-camera view candidate filters the known empty-floor/sofa false
+    # person boxes before NvDCF. Detector model/config and accepted assets are
+    # unchanged. Fail closed if this locally staged, hash-pinned viewer is absent.
+    monitor_viewer="$monitor_root/.runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app"
     if ! printf '%s  %s\n' \
-      '2602a28a191e3b8671e5e9e4d4fda1fc98d428b70b2d4235bfea8684c269483e' \
+      'a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6' \
       "$monitor_viewer" | sha256sum --check --status; then
-      echo 'START BLOCKED: validated DeepStream viewer is missing or changed.' >&2
+      echo 'START BLOCKED: staged person-filter viewer is missing or changed; restore the pinned local candidate.' >&2
       exit 2
     fi
     fullscreen_args=()

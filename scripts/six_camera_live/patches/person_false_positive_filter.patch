@@ -1,0 +1,56 @@
+--- a/deepstream_app.c
++++ b/deepstream_app.c
+@@ -1600,6 +1600,53 @@
+     return GST_PAD_PROBE_OK;
+   }
+
++  /* Camera-scoped false-person suppression for the daily room wall candidate.
++   * This probe runs after PGIE and before NvDCF, so rejected furniture boxes
++   * never create tracker targets. The base detector configuration is unchanged.
++   * CAM-02: a repeated empty-floor reflection proposal is low-confidence and
++   * unusually tall/wide in this fixed floor patch.
++   * CAM-03: repeated empty-sofa proposals are confined to the fixed sofa patch;
++   * the current moving-person trajectory remains outside this patch.
++   */
++  for (NvDsMetaList *l_frame = batch_meta->frame_meta_list; l_frame != NULL;
++       l_frame = l_frame->next) {
++    NvDsFrameMeta *frame_meta = (NvDsFrameMeta *) l_frame->data;
++    NvDsMetaList *l_obj = frame_meta->obj_meta_list;
++    while (l_obj != NULL) {
++      NvDsMetaList *next_obj = l_obj->next;
++      NvDsObjectMeta *obj = (NvDsObjectMeta *) l_obj->data;
++      const NvOSD_RectParams *r = &obj->rect_params;
++      const gfloat left = r->left, top = r->top;
++      const gfloat width = r->width, height = r->height;
++      const gfloat cx = left + width * 0.5f, cy = top + height * 0.5f;
++      gboolean suppress = FALSE;
++      const gchar *reason = NULL;
++      if (obj->class_id == 0) {
++        if (frame_meta->source_id == 1 && obj->confidence < 0.40f &&
++            cx >= 930.0f && cx <= 1010.0f && cy >= 580.0f && cy <= 670.0f &&
++            width >= 135.0f && width <= 210.0f &&
++            height >= 360.0f && height <= 460.0f) {
++          suppress = TRUE;
++          reason = "CAM-02-empty-floor";
++        } else if (frame_meta->source_id == 2 &&
++            ((cx >= 1450.0f && cx <= 1510.0f && cy >= 420.0f && cy <= 470.0f &&
++              width >= 80.0f && width <= 120.0f && height >= 120.0f && height <= 160.0f) ||
++             (cx >= 1515.0f && cx <= 1585.0f && cy >= 420.0f && cy <= 470.0f &&
++              width >= 80.0f && width <= 125.0f && height >= 135.0f && height <= 185.0f))) {
++          suppress = TRUE;
++          reason = "CAM-03-empty-sofa";
++        }
++      }
++      if (suppress) {
++        g_print ("ROOM_FALSE_PERSON_SUPPRESSED camera=CAM-%02u frame=%" G_GUINT64_FORMAT
++            " reason=%s confidence=%.4f bbox=%.1f,%.1f,%.1f,%.1f\n",
++            frame_meta->source_id + 1, (guint64) frame_meta->frame_num, reason,
++            obj->confidence, left, top, left + width, top + height);
++        nvds_remove_obj_meta_from_frame (frame_meta, obj);
++      }
++      l_obj = next_obj;
++    }
++  }
+   write_kitti_output (appCtx, batch_meta);
+
+   return GST_PAD_PROBE_OK;

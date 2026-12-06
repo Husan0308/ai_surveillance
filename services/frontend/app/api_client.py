@@ -10,9 +10,6 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequ
 class ApiClient(QObject):
     api_health_received = Signal(dict)
     ml_health_received = Signal(dict)
-    cameras_received = Signal(dict)
-    room_pair_received = Signal(dict)
-    acceptance_candidates_received = Signal(dict)
     request_failed = Signal(str, str)
 
     def __init__(self, base_url: str, parent: QObject | None = None) -> None:
@@ -23,13 +20,9 @@ class ApiClient(QObject):
         self.manager.setTransferTimeout(2500)
         self._inflight: set[str] = set()
 
-    def refresh_all(self, acceptance_enabled: bool = False) -> None:
+    def refresh_health(self) -> None:
         self._get("api_health", "/health")
         self._get("ml_health", "/api/v1/ml/health")
-        self._get("cameras", "/api/v1/cameras")
-        self._get("room_pair", "/api/v1/room-pair/identity")
-        if acceptance_enabled:
-            self._get("acceptance_candidates", "/api/v1/room-pair/acceptance-candidates")
 
     def _get(self, request_name: str, path: str) -> None:
         if request_name in self._inflight:
@@ -60,12 +53,6 @@ class ApiClient(QObject):
                 self.api_health_received.emit(data)
             elif request_name == "ml_health":
                 self.ml_health_received.emit(data)
-            elif request_name == "cameras":
-                self.cameras_received.emit(data)
-            elif request_name == "room_pair":
-                self.room_pair_received.emit(data)
-            elif request_name == "acceptance_candidates":
-                self.acceptance_candidates_received.emit(data)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             self.request_failed.emit(request_name, str(exc))
         finally:

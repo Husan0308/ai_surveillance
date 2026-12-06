@@ -23,12 +23,8 @@ import sys
 GPU_MODULES = ("torch", "torchgen", "functorch", "torchvision", "torchvision.libs", "triton", "nvidia", "cuda")
 GPU_DISTRIBUTIONS = ("torch", "torchvision", "triton", "cuda-", "nvidia-")
 GPU_VERSIONS = {"torch": "2.13.0+cu126", "torchvision": "0.28.0+cu126", "triton": "3.7.1"}
-ROLE_MODULES = {
-    "full": ("fastapi", "httpx", "uvicorn", "numpy", "yaml", "dotenv", "gi", "PySide6",
-             "cv2", "kafka", "google.protobuf", "torch", "torchvision", "torchreid"),
-    "identity": ("numpy", "cv2", "torch", "torchvision", "torchreid"),
-    "kafka": ("kafka", "google.protobuf"),
-}
+RUNTIME_MODULES = ("fastapi", "httpx", "uvicorn", "numpy", "yaml", "dotenv", "gi", "PySide6",
+                   "torch", "torchvision")
 
 
 def sha(path: Path) -> str:
@@ -68,7 +64,7 @@ def platform_check(prefix: Path) -> dict:
     return data
 
 
-def check(root: Path, role: str = "full") -> dict:
+def check(root: Path) -> dict:
     if sys.version_info[:2] != (3, 12) or sys.prefix == sys.base_prefix:
         raise ValueError("host runtime requires an explicit Ubuntu Python 3.12 venv")
     no_trash(Path(sys.executable))
@@ -80,7 +76,7 @@ def check(root: Path, role: str = "full") -> dict:
     # Imports must come from this venv, the explicitly declared GPU links, or
     # Ubuntu's ABI-matched GI packages, not another Python environment.
     local = prefix / "lib/python3.12/site-packages"
-    for name in ROLE_MODULES[role]:
+    for name in RUNTIME_MODULES:
         try:
             with contextlib.redirect_stdout(sys.stderr):
                 module = importlib.import_module(name)
@@ -106,7 +102,7 @@ def check(root: Path, role: str = "full") -> dict:
         except metadata.PackageNotFoundError:
             errors.append(f"{name}: pinned distribution missing")
     gst_version = None
-    if role == "full" and "gi" in modules:
+    if "gi" in modules:
         try:
             import gi
             gi.require_version("Gst", "1.0")
@@ -115,30 +111,11 @@ def check(root: Path, role: str = "full") -> dict:
             gst_version = Gst.version_string()
         except Exception as exc:
             errors.append(f"gi(Gst): {exc}")
-    if role in ("full", "identity") and "torchreid" in modules:
-        try:
-            from torchreid import models
-            from torchreid.reid.utils import load_pretrained_weights
-            if not callable(models.build_model) or not callable(load_pretrained_weights):
-                raise ValueError("OSNet API is unavailable")
-            import torch
-            if not torch.cuda.is_available():
-                raise ValueError("existing OSNet CUDA runtime is unavailable")
-        except Exception as exc:
-            errors.append(f"OSNet: {exc}")
-    if role in ("full", "kafka"):
-        try:
-            # Import/round-trip only. Never instantiate KafkaConsumer here.
-            sys.path.insert(0, str(root / "services/mv3dt_room"))
-            from schema_pb2 import Frame
-            Frame.FromString(Frame().SerializeToString())
-        except Exception as exc:
-            errors.append(f"Kafka protobuf schema: {exc}")
     if errors:
         raise ValueError("runtime preflight failed:\n  " + "\n  ".join(errors))
     return {"python": sys.executable, "version": sys.version.split()[0], "prefix": sys.prefix,
             "system_site_packages": any(p == "/usr/lib/python3/dist-packages" for p in sys.path),
-            "user_site_enabled": site.ENABLE_USER_SITE, "role": role, "modules": modules,
+            "user_site_enabled": site.ENABLE_USER_SITE, "modules": modules,
             "gstreamer": gst_version, "platform": platform,
             "requirements_sha256": sha(root / "requirements/runtime-host.lock.txt"),
             "camera_opened": False}
@@ -223,14 +200,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("check", "setup"))
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--role", choices=ROLE_MODULES, default="full")
     parser.add_argument("--gpu-site", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "setup":
             print(setup(args.root.resolve(), args.gpu_site))
         else:
-            print(json.dumps(check(args.root.resolve(), args.role), indent=2))
+            print(json.dumps(check(args.root.resolve()), indent=2))
         return 0
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"RUNTIME FAIL {exc}", file=sys.stderr)

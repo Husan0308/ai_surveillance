@@ -17,6 +17,9 @@ class CameraConfig:
     uri: str
     username: str
     password: str
+    latency_ms: int | None = None
+    decoder_low_latency_mode: bool = False
+    decoder_extra_surfaces: int | None = None
 
 
 @dataclass(frozen=True)
@@ -32,6 +35,17 @@ class CameraServiceSettings:
     wall_width: int
     wall_height: int
     startup_stagger_sec: float
+    source_latency_ms: int = 150
+    source_drop_on_latency: bool = True
+    source_extra_surfaces: int = 4
+
+
+def _as_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
 
 
 def _credential(camera_id: str, suffix: str, global_name: str, row_value: str = "") -> str:
@@ -62,22 +76,46 @@ def load_settings(path: str | Path | None = None) -> CameraServiceSettings:
         if not uri.startswith("rtsp://"):
             raise ValueError(f"{cid}: source must be rtsp://")
         seen.add(cid)
+        latency_ms = int(row["latency_ms"]) if row.get("latency_ms") is not None else None
+        decoder_extra_surfaces = (
+            int(row["decoder_extra_surfaces"])
+            if row.get("decoder_extra_surfaces") is not None else None
+        )
+        if latency_ms is not None and latency_ms < 1:
+            raise ValueError(f"{cid}: latency_ms must be >= 1")
+        if decoder_extra_surfaces is not None and not 0 <= decoder_extra_surfaces <= 24:
+            raise ValueError(f"{cid}: decoder_extra_surfaces must be 0..24")
         cameras.append(
             CameraConfig(
                 camera_id=cid,
                 uri=uri,
                 username=_credential(cid, "USERNAME", "SURVEILLANCE_RTSP_USERNAME", row.get("username", "")),
                 password=_credential(cid, "PASSWORD", "SURVEILLANCE_RTSP_PASSWORD", row.get("password", "")),
+                latency_ms=latency_ms,
+                decoder_low_latency_mode=_as_bool(row.get("decoder_low_latency_mode", False)),
+                decoder_extra_surfaces=decoder_extra_surfaces,
             )
         )
     if not cameras:
         raise ValueError("at least one enabled camera is required")
 
     deepstream = raw.get("deepstream") or {}
+    source_latency_ms = int(deepstream.get("latency_ms", 150))
+    source_extra_surfaces = int(deepstream.get("decoder_extra_surfaces", 4))
+    rtsp_transport = os.getenv(
+        "CAMERA_SERVICE_RTSP_TRANSPORT",
+        str(deepstream.get("rtsp_transport", "tcp")),
+    ).strip().lower()
+    if rtsp_transport not in {"auto", "tcp", "udp"}:
+        raise ValueError("deepstream.rtsp_transport must be auto, tcp, or udp")
+    if source_latency_ms < 1:
+        raise ValueError("deepstream.latency_ms must be >= 1")
+    if not 0 <= source_extra_surfaces <= 24:
+        raise ValueError("deepstream.decoder_extra_surfaces must be 0..24")
     return CameraServiceSettings(
         cameras=tuple(cameras),
         gpu_id=int(os.getenv("CAMERA_SERVICE_GPU_ID", deepstream.get("gpu_id", 0))),
-        rtsp_transport=os.getenv("CAMERA_SERVICE_RTSP_TRANSPORT", "tcp").strip().lower(),
+        rtsp_transport=rtsp_transport,
         latency_ms=max(40, int(os.getenv("CAMERA_SERVICE_RTSP_LATENCY_MS", "80"))),
         extra_surfaces=max(2, min(16, int(os.getenv("CAMERA_SERVICE_EXTRA_SURFACES", "8")))),
         source_fps=max(1, int(os.getenv("CAMERA_SERVICE_SOURCE_FPS", "20"))),
@@ -86,4 +124,7 @@ def load_settings(path: str | Path | None = None) -> CameraServiceSettings:
         wall_width=max(960, int(os.getenv("CAMERA_SERVICE_WALL_WIDTH", "1920"))),
         wall_height=max(360, int(os.getenv("CAMERA_SERVICE_WALL_HEIGHT", "720"))),
         startup_stagger_sec=max(0.1, float(os.getenv("CAMERA_SERVICE_STARTUP_STAGGER_SEC", "0.50"))),
+        source_latency_ms=source_latency_ms,
+        source_drop_on_latency=_as_bool(deepstream.get("drop_on_latency", True)),
+        source_extra_surfaces=source_extra_surfaces,
     )

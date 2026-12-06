@@ -27,6 +27,87 @@ HEADER_V3 = struct.Struct("<8sIQQIIIIIIQQQII")
 HEADER_V4 = struct.Struct("<8sIQQIIIIIIQQQQII")
 DEFAULT_PATH = "/dev/shm/v11_ui_preview_cam01_v1.bin"
 DEFAULT_NOTIFY_PATH = "/dev/shm/v11_ui_preview_notify_v1.sock"
+_UINT32_MAX = (1 << 32) - 1
+_UINT64_MAX = (1 << 64) - 1
+
+
+def _is_uint(value: object, maximum: int) -> bool:
+    return type(value) is int and 0 <= value <= maximum
+
+
+def _validate_tracker_snapshot(snapshot: object, *, pts_ns: int,
+                               tracker_frame_num: int,
+                               source_frame_num: int) -> tuple[bool, int | None, bool]:
+    """Validate a v5 fullscreen snapshot without deriving provenance.
+
+    Snapshot schema v1 (no schema marker) remains readable for compatibility,
+    but carries no trusted source generation. Schema v2 carries an explicit
+    validity bit and a generation copied from the exact NvDsFrameMeta token.
+    """
+    if not isinstance(snapshot, dict):
+        return False, None, False
+    if (not _is_uint(snapshot.get("source_id"), 5)
+            or snapshot.get("camera_id") != f"CAM-{snapshot['source_id'] + 1:02d}"
+            or not _is_uint(snapshot.get("pts_ns"), _UINT64_MAX)
+            or snapshot.get("pts_ns") != pts_ns
+            or not _is_uint(snapshot.get("frame_num"), _UINT32_MAX)
+            or snapshot.get("frame_num") != tracker_frame_num
+            or not _is_uint(snapshot.get("source_frame_num"), _UINT32_MAX)
+            or snapshot.get("source_frame_num") != source_frame_num):
+        return False, None, False
+    if (type(snapshot.get("source_pts_valid")) is not bool
+            or type(snapshot.get("source_frame_num_valid")) is not bool
+            or snapshot.get("source_frame_num_valid") is not True
+            or (snapshot["source_pts_valid"] is False and snapshot["pts_ns"] != 0)):
+        return False, None, False
+
+    if "snapshot_schema_version" not in snapshot:
+        # Old v5 records have an identity snapshot but no per-frame generation.
+        return True, None, False
+    schema = snapshot["snapshot_schema_version"]
+    if type(schema) is not int or schema != 2:
+        return False, None, False
+
+    source_generation_valid = snapshot.get("source_generation_valid")
+    source_generation = snapshot.get("source_generation")
+    if (type(source_generation_valid) is not bool
+            or "source_generation" not in snapshot):
+        return False, None, False
+    if source_generation_valid:
+        if not _is_uint(source_generation, _UINT64_MAX):
+            return False, None, False
+    elif source_generation is not None:
+        return False, None, False
+
+    if (not _is_uint(snapshot.get("source_frame_sequence"), _UINT64_MAX)
+            or snapshot["source_frame_sequence"] == 0
+            or not _is_uint(snapshot.get("selection_generation"), _UINT32_MAX)
+            or snapshot["selection_generation"] == 0
+            or snapshot.get("source_identity_stage") != "post_tracker_pre_tiler"
+            or snapshot.get("identity_correlation") != "gst_buffer_pts_exact"):
+        return False, None, False
+
+    for key in ("objects", "fullscreen_objects"):
+        rows = snapshot.get(key)
+        if not isinstance(rows, list):
+            return False, None, False
+        for row in rows:
+            if not isinstance(row, dict):
+                return False, None, False
+            if (not _is_uint(row.get("source_id"), 5)
+                    or row.get("camera_id") != snapshot["camera_id"]
+                    or row.get("source_id") != snapshot["source_id"]
+                    or not _is_uint(row.get("frame_num"), _UINT32_MAX)
+                    or row.get("frame_num") != snapshot["frame_num"]
+                    or not _is_uint(row.get("source_frame_num"), _UINT32_MAX)
+                    or row.get("source_frame_num") != snapshot["source_frame_num"]
+                    or not _is_uint(row.get("pts_ns"), _UINT64_MAX)
+                    or row.get("pts_ns") != snapshot["pts_ns"]
+                    or "source_generation" not in row
+                    or row.get("source_generation_valid") is not source_generation_valid
+                    or row.get("source_generation") != source_generation):
+                return False, None, False
+    return True, source_generation, source_generation_valid
 
 
 class PreviewFrameNotifyReceiver:
@@ -117,6 +198,8 @@ class PreviewFrame:
     preview_prepare_complete_ns: int = 0
     tracker_ready_ns: int = 0
     tracker_snapshot: dict | None = None
+    source_generation: int | None = None
+    source_generation_valid: bool = False
 
 
 class PreviewFrameWriter:
@@ -235,13 +318,20 @@ class PreviewFrameReader:
         max_age_sec: float = 1.20,
         after_sequence: int | None = None,
         metadata_only: bool = False,
+        nonblocking_lock: bool = False,
     ) -> PreviewFrame | None:
         if not self._ensure_open():
             return None
         assert self.fd is not None and self.mm is not None
         locked = False
         try:
-            fcntl.flock(self.fd, fcntl.LOCK_SH)
+            lock_flags = fcntl.LOCK_SH | (fcntl.LOCK_NB if nonblocking_lock else 0)
+            try:
+                fcntl.flock(self.fd, lock_flags)
+            except BlockingIOError:
+                # Optional UI readers may skip a busy publication rather than
+                # waiting for the producer's full-frame critical section.
+                return None
             locked = True
             self.mm.seek(0)
             raw = self.mm.read(min(HEADER_SIZE_V5, self.size))
@@ -266,6 +356,8 @@ class PreviewFrameReader:
             preview_prepare_complete_ns = 0
             tracker_ready_ns = 0
             tracker_snapshot = None
+            source_generation = None
+            source_generation_valid = False
             if version == 2:
                 decoder_out_ns = int(HEADER_V2.unpack(raw[: HEADER_V2.size])[-1])
             elif version == 3:
@@ -294,10 +386,14 @@ class PreviewFrameReader:
                         return None
                     if metadata_size:
                         tracker_snapshot = json.loads(raw[128:128 + metadata_size].decode("utf-8"))
-                        if (not isinstance(tracker_snapshot, dict)
-                                or int(tracker_snapshot.get("pts_ns", -1)) != pts_ns
-                                or int(tracker_snapshot.get("frame_num", -1)) != tracker_frame_num
-                                or int(tracker_snapshot.get("source_frame_num", -1)) != source_frame_num):
+                        valid, source_generation, source_generation_valid = (
+                            _validate_tracker_snapshot(
+                                tracker_snapshot, pts_ns=pts_ns,
+                                tracker_frame_num=tracker_frame_num,
+                                source_frame_num=source_frame_num,
+                            )
+                        )
+                        if not valid:
                             return None
             if (width <= 0 or height <= 0 or stride < width * 4
                     or payload_size != stride * height
@@ -322,6 +418,8 @@ class PreviewFrameReader:
                 preview_prepare_complete_ns=preview_prepare_complete_ns,
                 tracker_ready_ns=tracker_ready_ns,
                 tracker_snapshot=tracker_snapshot,
+                source_generation=source_generation,
+                source_generation_valid=source_generation_valid,
             )
         except (BufferError, OSError, ValueError, struct.error):
             self.close()

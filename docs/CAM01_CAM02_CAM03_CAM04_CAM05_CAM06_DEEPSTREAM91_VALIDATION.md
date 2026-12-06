@@ -1,3 +1,5 @@
+> **Retired historical procedure (2026-11-10):** `scripts/validate_cam_six.py` and its `scripts/cam_six_validation` implementation were decommissioned. Commands below are historical and must not be run. The supported six-camera application is documented in `SIX_CAMERA_LIVE_VIEWER.md`.
+
 # CAM-01 through CAM-06 DeepStream 9.1 validation
 
 This is the final camera-only stage. It extends the validated five-camera / 100 ms

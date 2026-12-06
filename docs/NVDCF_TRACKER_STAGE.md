@@ -1,3 +1,5 @@
+> **Historical diagnostic profile (2026-11-10):** The batch-two PeopleNet diagnostic and `stable_person` NvDCF profile documented here are not selected by the supported six-camera viewer. Those two unreferenced config files were retired; use the pinned runtime configuration selected by `scripts/six_camera_live/monitor.sh`. This document is retained as history.
+
 # NvDCF per-camera tracker stage
 
 Branch: `rebuild/deepstream91-nvdcf-v1-20260919`

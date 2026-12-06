@@ -1,6 +1,10 @@
 """Opt-in, container-local native shutdown backtrace; no pipeline mutations."""
 from pathlib import Path
+import os
+import stat
 import subprocess
+
+from services.shared.credential_redaction import child_environment_without_camera_secrets
 
 
 # These are read-only observations while gdb has stopped every inferior thread.
@@ -117,13 +121,17 @@ print("F5_MUTEX_SNAPSHOT_END")
 '''
 
 
-def debugger_arguments():
+def debugger_arguments(pid=1, *, mutex_diagnostic=True):
     """No auto-loading, memory mutation, signal injection, or argument dumps."""
-    return ["--data-directory=/diag/gdb-data", "-nx", "-batch",
+    arguments = ["--data-directory=/diag/gdb-data", "-nx", "-batch",
         "-iex", "set auto-load off", "-iex", "set debuginfod enabled off",
         "-ex", "set pagination off", "-ex", "set print frame-arguments none",
-        "-ex", "attach 1", "-ex", "info threads", "-ex", "thread apply all bt",
-        "-ex", "python exec(" + repr(MUTEX_DIAGNOSTIC) + ")", "-ex", "detach"]
+        "-ex", f"attach {int(pid)}", "-ex", "info threads", "-ex", "thread apply all bt",
+    ]
+    if mutex_diagnostic:
+        arguments.extend(("-ex", "python exec(" + repr(MUTEX_DIAGNOSTIC) + ")"))
+    arguments.extend(("-ex", "detach"))
+    return arguments
 
 
 def debugger_command(command, image):
@@ -134,6 +142,101 @@ def debugger_command(command, image):
         "-v", "/usr/lib/x86_64-linux-gnu:/diag/lib:ro",
         "-v", "/usr/share/gdb:/diag/gdb-data:ro"]
     return result
+
+
+SIX_LIVE_NATIVE_EXE = "/opt/live/deepstream-app-mosaic"
+
+
+def six_live_debugger_command(command, image, diagnostic_dir):
+    """Opt-in tooling bundle only; default seccomp and all other caps unchanged."""
+    bundle = Path(diagnostic_dir).resolve()
+    for name in ("gdb", "lib/ld-linux-x86-64.so.2", "capture.py", "target.py", "manifest.json"):
+        if not (bundle / name).is_file():
+            raise RuntimeError("incomplete isolated GDB bundle: " + name)
+    result = list(command)
+    at = result.index(image)
+    result[at:at] = ["--cap-add=SYS_PTRACE", "--mount",
+        f"type=bind,src={bundle},dst=/diag,readonly"]
+    return result
+
+
+def validate_six_live_bundle(binary, directory):
+    import hashlib
+    import json
+    scope = Path('/proc/sys/kernel/yama/ptrace_scope')
+    if scope.exists() and scope.read_text().strip() not in ('0', '1'):
+        raise RuntimeError("host ptrace policy does not support same-UID diagnostic attachment")
+    bundle = Path(directory).resolve()
+    binary = Path(binary).resolve()
+    if "deepstream-shutdown-gdb-" not in str(bundle.parent) or bundle.parent not in binary.parents:
+        raise RuntimeError("GDB mode requires the isolated shutdown diagnostic build")
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    if not manifest.get("diagnostic_only") or hashlib.sha256(binary.read_bytes()).hexdigest() != manifest["binary_sha256"]:
+        raise RuntimeError("diagnostic viewer hash mismatch")
+    if manifest["build_id"] != manifest["debug_build_id"] or not (bundle / manifest["symbol"]).is_file():
+        raise RuntimeError("matching debug symbols missing")
+    from scripts.deepstream91.prepare_shutdown_gdb_bundle import build_id
+    symbol = (bundle / manifest["symbol"]).resolve()
+    if bundle not in symbol.parents or hashlib.sha256(symbol.read_bytes()).hexdigest() != manifest["debug_sha256"]:
+        raise RuntimeError("debug symbol hash mismatch")
+    if build_id(binary) != manifest["build_id"] or build_id(symbol) != manifest["build_id"]:
+        raise RuntimeError("actual build-ID mismatch")
+    for name, expected in manifest["tool_hashes"].items():
+        tool = (bundle / name).resolve()
+        if bundle not in tool.parents or hashlib.sha256(tool.read_bytes()).hexdigest() != expected:
+            raise RuntimeError("diagnostic tooling hash mismatch")
+    six_live_debugger_command(["docker", "run", "image"], "image", bundle)
+
+
+def start_shutdown_capture(container, output, diagnostics, proc, deadline, result):
+    import threading
+    import time
+    def capture():
+        try:
+            if not diagnostics.null_started.wait(3):
+                result.update(ok=proc.poll() == 0, reason="no NULL-entry marker")
+            elif diagnostics.null_completed.wait(.5):
+                result.update(ok=True, reason="NULL transition returned")
+            elif deadline is None or deadline - time.monotonic() < 7:
+                result.update(ok=False, reason="insufficient capture/cleanup budget")
+            else:
+                result.update(six_live_shutdown_backtrace(container, output))
+                result["ok"] = result["capture_exit"] == 0
+                if not result["ok"] and diagnostics.null_completed.is_set() and proc.poll() == 0:
+                    result.update(ok=True, reason="clean NULL completion before snapshot")
+        except Exception as error:
+            result.update(ok=False, error=type(error).__name__)
+    thread = threading.Thread(target=capture, name="bounded-shutdown-gdb", daemon=True)
+    thread.start()
+    return thread
+
+
+def _open_private_output(path: Path):
+    """Create exclusive diagnostic artifacts under a private user-owned directory."""
+    parent = path.parent.stat()
+    if parent.st_uid != os.getuid() or stat.S_IMODE(parent.st_mode) & 0o077:
+        raise RuntimeError("shutdown diagnostic directory must be private and user-owned")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    return os.fdopen(fd, "w", encoding="utf-8")
+
+
+def six_live_shutdown_backtrace(container, output: Path):
+    """One container-local snapshot, including detach/resume checks, within 5s."""
+    if not container.startswith("ai-surveillance-six-live-"):
+        raise RuntimeError("refusing unrelated container")
+    import time
+    started = time.monotonic()
+    command = ["docker", "exec", "--user", f"{os.getuid()}:{os.getgid()}", container,
+               "python3", "/diag/capture.py", SIX_LIVE_NATIVE_EXE]
+    with _open_private_output(Path(output)) as log:
+        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
+            timeout=5, check=False, env=child_environment_without_camera_secrets())
+    return {"capture_exit": result.returncode,
+            "elapsed_seconds": round(time.monotonic() - started, 6),
+            "evidence": str(output)}
 
 
 def shutdown_backtrace(container, output: Path):

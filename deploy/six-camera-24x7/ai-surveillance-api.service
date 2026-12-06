@@ -1,0 +1,24 @@
+[Unit]
+Description=AI Surveillance API
+Wants=ai-surveillance-ml.service
+After=network.target ai-surveillance-ml.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=apsidal
+Group=apsidal
+WorkingDirectory=/home/apsidal/ai_surveillance-gate3j
+EnvironmentFile=-/etc/ai-surveillance/backend.env
+ExecStart=/usr/bin/env API_HOST=127.0.0.1 API_PORT=8100 ML_HOST=127.0.0.1 ML_PORT=8001 ML_SERVICE_URL=http://127.0.0.1:8001 FRONTEND_API_BASE_URL=http://127.0.0.1:8100 PYTHON_DOTENV_DISABLED=1 /home/apsidal/ai_surveillance-gate3j/.runtime/full-stack-venv/bin/python -B -m services.api_service.app.main
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
