@@ -13,18 +13,21 @@ from services.gpu.runtime.telemetry_staging import StagedTelemetry
 
 
 def test_isolated_mosaic_identity_is_captured_before_tiler_not_from_composite():
-    root = __import__("pathlib").Path(__file__).resolve().parents[1]
-    source = (root / ".runtime/deepstream-ml-telemetry-offline-20261028-r1/"
-              "sources/apps/sample_apps/deepstream-app/mosaic_preview_branch.c").read_text()
-    pre_tiler = source.split("fullscreen_analytics_probe (", 1)[1].split(
-        "clone_fullscreen_batch_buffer (", 1)[0]
-    post_tiler = source.split("camera_labels_probe (", 1)[1].split(
-        "static gboolean\nstats_tick", 1)[0]
-    assert "remember_mosaic_frame_identity (preview, source," in pre_tiler
-    assert "remember_mosaic_frame_identity (preview, buffer," not in post_tiler
-    assert "identity->valid = FALSE;" in source.split(
-        "note_published_mosaic_sources (", 1)[1].split("static gchar *make_fullscreen_snapshot", 1)[0]
-    assert "if (ok)\n    note_published_mosaic_sources (preview, buffer);" in source
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "services/gpu/runtime/mosaic_preview/"
+              "mosaic_preview_branch.c").read_text()
+    probe = source.split("fullscreen_analytics_probe (", 1)[1].split(
+        "take_fullscreen_batch_copy (", 1)[0]
+    attach = source.split("preview->fullscreen_analytics_probe_id = gst_pad_add_probe (", 1)[1].split(
+        "preview->fullscreen_request_timer_id", 1)[0]
+    assert "clone_fullscreen_batch_buffer (source, generation," in probe
+    assert "entry->original = source;" in probe
+    assert "entry->copy = copy;" in probe
+    assert "GST_PAD_PROBE_TYPE_BUFFER" in attach
+    assert "fullscreen_analytics_probe, preview, NULL" in attach
+    assert "The normal grid keeps the original buffer." in probe
 
 
 def _line(kind: str, payload: dict) -> str:

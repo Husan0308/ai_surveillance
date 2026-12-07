@@ -187,23 +187,6 @@ def test_selected_fullscreen_uses_correlated_source_identity_and_native_tiler_sh
     assert 'g_getenv ("V11_UI_FULLSCREEN_PREVIEW_ENABLE")' in source
 
 
-def test_fullscreen_branch_taps_the_post_tracker_pre_tiler_batch():
-    root = Path(__file__).resolve().parents[1]
-    branch = (root / "services/gpu/runtime/mosaic_preview/mosaic_preview_branch.c").read_text()
-    app = (root / ".runtime/fullscreen-quality-fix-20261026-r2/sources/apps/sample_apps/"
-           "deepstream-app/deepstream_app.c").read_text()
-    common_start = app.index("create_common_elements (NvDsConfig * config")
-    common_end = app.index("static gboolean\nis_sink_available_for_source_id", common_start)
-    common = app[common_start:common_end]
-    tracker = common.index("pipeline->common_elements.tracker_bin.bin")
-    tee = common.index("pipeline->common_elements.tee =")
-
-    assert tracker < tee  # The common analytics tee is created after nvtracker.
-    assert 'GstElement *tee = app_ctx->pipeline.common_elements.tee;' in branch
-    assert 'gst_element_factory_make ("nvmultistreamtiler",\n      "fullscreen-preview-tiler")' in branch
-    assert "fullscreen_input_probe" in branch
-
-
 def test_fullscreen_copy_diagnostics_separate_partial_batches_and_stale_generations():
     source = (Path(__file__).resolve().parents[1] /
               "services/gpu/runtime/mosaic_preview/mosaic_preview_branch.c").read_text()
@@ -346,42 +329,6 @@ def test_fullscreen_snapshot_correlates_post_tracker_and_post_tiler_objects():
     assert '_fullscreen_metadata_is_correlated(tile, camera_id, latest)' in verifier
     assert 'metadata.get("branch_pts_ns") == latest["pts_ns"]' not in verifier
     assert '"selection_generation": latest["selection_generation"]' in verifier
-
-
-def test_fullscreen_generation_comes_from_exact_immutable_native_frame_token():
-    root = Path(__file__).resolve().parents[1]
-    candidate = root / (
-        ".runtime/deepstream-fix6-upstream-20261031/sources/apps/"
-        "sample_apps/deepstream-app"
-    )
-    monitor = (candidate / "six_live_monitor.c").read_text()
-    branch = (candidate / "mosaic_preview_branch.c").read_text()
-    getter = monitor.split(
-        "gboolean six_live_preview_frame_generation (", 1
-    )[1].split("void six_live_preview_frame (", 1)[0]
-    owner = monitor.split(
-        "static SourceOwnerResult source_frame_owner (", 1
-    )[1].split("gboolean six_live_preview_frame_generation (", 1)[0]
-    queue = branch.split(
-        "queue_fullscreen_identity (MosaicPreview *preview", 1
-    )[1].split("static FullscreenFrameIdentity *\ntake_fullscreen_identity", 1)[0]
-    assert "fm->frame_user_meta_list" in owner
-    assert "matches != 1" in owner
-    assert "token->source_id != fm->source_id" in owner
-    assert "source_generation[fm->source_id] == token->generation" in owner
-    assert "six_live_preview_frame_generation (" in queue
-    assert "identity->source_generation = source_generation" in queue
-    assert "identity->source_generation_valid = source_generation_valid" in queue
-    assert "source_generation[source_id]" not in queue
-    assert "owner.source_pts != frame_meta->buf_pts" in getter
-    assert "*generation = owner.generation" in getter
-    label_probe = branch.split("fullscreen_label_probe (GstPad *pad", 1)[1].split(
-        "static GstPadProbeReturn\nfullscreen_osd_output_probe", 1
-    )[0]
-    assert label_probe.index("record_fullscreen_tiler_metadata") < label_probe.index(
-        "nvds_add_display_meta_to_frame"
-    )
-    assert "NO_EXACT_POST_TRACKER_FRAME_MATCH" in label_probe
 
 
 def test_build_preparer_patches_only_new_copy_and_preserves_official_pin(tmp_path):
@@ -568,7 +515,7 @@ def test_native_branch_maps_zero_based_source_ids_to_one_based_camera_ids():
     assert 'MOSAIC_PREVIEW_PATH = "/dev/shm/ai-surveillance-mosaic-preview/preview-v1.bin"' in ipc
     assert 'CONTAINER_MOSAIC_PREVIEW_PATH = f"{CONTAINER_MOSAIC_PREVIEW_DIR}/preview-v1.bin"' in ipc
     assert '"/run/mosaic-preview/preview-v1.bin"' in source
-    launcher = (root / "services/gpu/runtime/live_launcher.py").read_text()
+    launcher = (root / "services/gpu/runtime/container_manager.py").read_text()
     assert 'V11_UI_MOSAIC_PREVIEW_PATH={CONTAINER_MOSAIC_PREVIEW_PATH}' in launcher
 
 

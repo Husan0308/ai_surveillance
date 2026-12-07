@@ -7,6 +7,8 @@ adapter; no native metadata pointer or video buffer crosses the process edge.
 from __future__ import annotations
 
 import json
+import re
+import threading
 import time
 from typing import Any
 
@@ -16,6 +18,9 @@ from services.gpu.runtime.telemetry_staging import StagedTelemetry
 
 MAX_NATIVE_RECORD_BYTES = 256 * 1024
 STAGE_NAMES = ("decode", "mux", "pgie", "tracker", "preview")
+_TRACKER_SOURCE = re.compile(
+    r'^SIX_TRACKER_FRAME\s+\{\s*"source_id"\s*:\s*([0-5])(?:\s*[,}])'
+)
 
 
 class NativeTelemetryReceiver:
@@ -137,6 +142,88 @@ class NativeTelemetryReceiver:
                 source_size=source_size, pipeline_size=pipeline_size,
                 objects=objects, detector_proposals=proposals, source_epoch=generation)
         return False
+
+
+class LatestTrackerFrameDispatcher:
+    """Parse current UI tracker snapshots off the native stdout reader.
+
+    The shared-memory tracker contract is latest-only. Keep at most one pending
+    frame per camera so a slow JSON/IPC consumer cannot hold up source-health
+    heartbeats or grow an unbounded queue. This does not touch the video or
+    analytics path; DeepStream continues to process every frame.
+    """
+
+    def __init__(self, receiver: NativeTelemetryReceiver) -> None:
+        self.receiver = receiver
+        self._condition = threading.Condition()
+        self._pending: dict[int, str] = {}
+        self._stopping = False
+        self._thread: threading.Thread | None = None
+        self._next_source = 0
+        self.submitted = 0
+        self.processed = 0
+        self.coalesced = 0
+        self.failure_code: str | None = None
+
+    def start(self) -> None:
+        with self._condition:
+            if self._thread is not None:
+                return
+            self._thread = threading.Thread(
+                target=self._run, name="latest-tracker-telemetry",
+                args=(), daemon=False)
+            self._thread.start()
+
+    def submit(self, line: str) -> bool:
+        match = _TRACKER_SOURCE.match(line)
+        if match is None:
+            # Preserve receiver validation/error accounting for malformed rows.
+            return self.receiver.ingest(line)
+        source_id = int(match.group(1))
+        with self._condition:
+            if self._stopping:
+                return False
+            self.submitted += 1
+            if source_id in self._pending:
+                self.coalesced += 1
+            self._pending[source_id] = line
+            self._condition.notify()
+        return True
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                while not self._pending and not self._stopping:
+                    self._condition.wait()
+                if not self._pending and self._stopping:
+                    return
+                source_id = next(
+                    (self._next_source + offset) % len(DEFAULT_CAMERA_IDS)
+                    for offset in range(len(DEFAULT_CAMERA_IDS))
+                    if (self._next_source + offset) % len(DEFAULT_CAMERA_IDS) in self._pending
+                )
+                line = self._pending.pop(source_id)
+                self._next_source = (source_id + 1) % len(DEFAULT_CAMERA_IDS)
+            try:
+                self.receiver.ingest(line)
+                self.processed += 1
+            except Exception as exc:  # Preserve output draining; surface failure safely.
+                self.failure_code = f"TRACKER_TELEMETRY_WORKER_FAILED:{type(exc).__name__}"
+                with self._condition:
+                    self._pending.clear()
+                    self._stopping = True
+                    self._condition.notify_all()
+                return
+
+    def stop(self, *, timeout: float = 5.0) -> bool:
+        with self._condition:
+            self._stopping = True
+            self._condition.notify_all()
+            thread = self._thread
+        if thread is None:
+            return True
+        thread.join(timeout=max(0.0, timeout))
+        return not thread.is_alive() and self.failure_code is None
 
 
 class TelemetryPublisherLoop:

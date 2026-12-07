@@ -50,6 +50,11 @@ case "${1:-}" in
     if [[ -z "${XAUTHORITY:-}" && -r "$monitor_xauthority" ]]; then
       export XAUTHORITY="$monitor_xauthority"
     fi
+    # Rebuild only when the staged binary is absent. The helper verifies the
+    # pinned hash and refuses to overwrite any mismatched candidate. On an
+    # ordinary day this is a fast no-op; on a checkout with stale build
+    # objects it performs a clean DeepStream 9.1 build before camera startup.
+    bash "$monitor_root/scripts/six_camera_live/rebuild_staged_viewer.sh"
     # Local six-camera view candidate filters the known empty-floor/sofa false
     # person boxes before NvDCF. Detector model/config and accepted assets are
     # unchanged. Fail closed if this locally staged, hash-pinned viewer is absent.

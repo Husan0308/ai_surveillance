@@ -58,6 +58,16 @@ def _fake_child(tmp_path, *, graceful=True, exit_code=None):
     return [sys.executable, str(child)]
 
 
+def _bypass_candidate_pins_for_unit(monkeypatch):
+    """Let preflight unit tests reach their specifically mocked gate.
+
+    Candidate provenance tests are separate and require an ignored local
+    .runtime bundle; a missing candidate must not mask GPU/ownership behavior.
+    """
+    monkeypatch.setattr(module, '_verify_candidate_file', lambda *_a, **_k: None)
+    monkeypatch.setattr(module, '_verify_runtime_image_pin', lambda: None)
+
+
 def _good_health(port, timeout=3):
     del timeout
     if port == 8100:
@@ -195,6 +205,7 @@ def test_short_mode_labels_never_claim_18m_or_soak_and_qt_is_not_observed():
 @pytest.mark.parametrize(('free_mib', 'accepted'), [(8026, True), (5119, False)])
 def test_simulated_vram_samples_use_the_existing_5120_mib_preflight_gate(
         monkeypatch, free_mib, accepted):
+    _bypass_candidate_pins_for_unit(monkeypatch)
     assert module.GPU_MIN_FREE_MIB == 5120
     monkeypatch.setattr(module, 'session', lambda *_: (True, ':fixture', '/tmp/xauth'))
     monkeypatch.setattr(module, '_container_names', lambda *_: ())
@@ -214,6 +225,8 @@ def test_simulated_vram_samples_use_the_existing_5120_mib_preflight_gate(
         with pytest.raises(RuntimeError, match='gpu_unavailable_or_insufficient_free_vram'):
             module.preflight(deadline=time.monotonic() + 10)
 def test_candidate_source_and_binary_are_alarm_free_and_isolated():
+    if not module.CANDIDATE.is_file() or not (module.CANDIDATE_SOURCE / 'six_live_monitor.c').is_file():
+        pytest.skip('requires the preserved local 18M native candidate under ignored .runtime')
     src = module.CANDIDATE_SOURCE / 'six_live_monitor.c'
     exe = module.CANDIDATE
     assert 'alarm(800)' not in src.read_text() and '_exit (124)' not in src.read_text()
@@ -226,6 +239,8 @@ def test_candidate_source_and_binary_are_alarm_free_and_isolated():
 
 
 def test_fix6_generation_ownership_and_upstream_counters_are_isolated():
+    if not (module.CANDIDATE_SOURCE / 'six_live_monitor.c').is_file():
+        pytest.skip('requires the preserved local Fix6 native source bundle under ignored .runtime')
     source = module.CANDIDATE_SOURCE / 'six_live_monitor.c'
     monitor = source.read_text()
     upstream = module.CANDIDATE_SOURCE / 'six_live_upstream_progress.c'
@@ -259,6 +274,8 @@ def test_fix6_generation_ownership_and_upstream_counters_are_isolated():
 
 
 def test_fix6_candidate_cli_constructs_without_opening_cameras():
+    if not module.CANDIDATE_LAUNCHER.is_file():
+        pytest.skip('requires the preserved local Fix6 launcher under ignored .runtime')
     env = os.environ.copy()
     env['SIX_LIVE_PROJECT_ROOT'] = str(ROOT)
     env['PYTHONPATH'] = str(ROOT)
@@ -1326,6 +1343,7 @@ def test_start_rejects_duplicate_from_preflight_before_systemd(tmp_path, monkeyp
 
 
 def test_exact_existing_six_camera_container_blocks_preflight(monkeypatch):
+    _bypass_candidate_pins_for_unit(monkeypatch)
     monkeypatch.setattr(module, 'session', lambda timeout=5: (True, ':fixture', '/tmp/xauth'))
     monkeypatch.setattr(module, '_container_names', lambda timeout=7: ('ai-surveillance-six-live-88-abcdef123456',))
     monkeypatch.setattr(module, 'gpu_snapshot', lambda timeout=5: {'vram_free_mib': 9000})
@@ -1340,6 +1358,7 @@ def test_exact_existing_six_camera_container_blocks_preflight(monkeypatch):
 
 
 def test_health_preflight_precedes_duplicate_owner_check(monkeypatch):
+    _bypass_candidate_pins_for_unit(monkeypatch)
     observed = []
     monkeypatch.setattr(module, 'session', lambda timeout=5: (observed.append('x11') or True, ':fixture', '/tmp/xauth'))
     monkeypatch.setattr(module, '_container_names', lambda timeout=7: (observed.append('docker') or ()))

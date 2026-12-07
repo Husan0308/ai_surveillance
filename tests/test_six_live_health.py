@@ -142,12 +142,16 @@ def test_native_progress_rejects_wrong_logical_mapping_and_fatal_metadata():
     assert mon.snapshot(now=1)["samples"] == 0
 
 
-def test_parent_output_pump_uses_native_progress_for_readiness():
+def test_parent_output_pump_uses_native_progress_for_readiness(capsys):
     from io import StringIO
     from services.gpu.runtime import live_launcher
     from services.shared.credential_redaction import CredentialRedactor
 
     lines = []
+    lines.append('SIX_PIPELINE {"status":"playing","monotonic_ns":1000000000}')
+    lines.append('MOSAIC_PREVIEW_STATS {"publish_fps":8.0}')
+    lines.append('MOSAIC_LABEL_METADATA {"frame_meta_count":1}')
+    lines.append("")
     for second, count in ((1, 20), (2, 40), (3, 60)):
         lines.extend(six_progress(source_id, second * 1_000_000_000, count)
                      for source_id in range(6))
@@ -156,10 +160,17 @@ def test_parent_output_pump_uses_native_progress_for_readiness():
         stdout = StringIO("\n".join(lines) + "\n")
 
     monitor = SourceFpsMonitor()
+    diagnostics = live_launcher.ChildOutputDiagnostics()
     live_launcher._pump_lines(ChildOutput(), CredentialRedactor(), monitor,
-                              live_launcher.ChildOutputDiagnostics())
+                              diagnostics)
     assert monitor.snapshot()["ready"]
     assert monitor.snapshot()["source_progress_mode"] == "native_decode_and_tracker_counters"
+    output = capsys.readouterr().out
+    assert "SIX_PROGRESS" not in output
+    assert "SIX_PIPELINE" not in output
+    assert "MOSAIC_PREVIEW_STATS" not in output
+    assert "MOSAIC_LABEL_METADATA" not in output
+    assert len(diagnostics.snapshot()["source_progress_messages"]) == 18
 
 
 def test_zero_fps_causes_fail_closed():
@@ -222,11 +233,12 @@ def test_live_launcher_uses_monitor_before_and_during_timer():
     from pathlib import Path
     launcher = Path(__file__).resolve().parents[1] / "services/gpu/runtime/live_launcher.py"
     code = launcher.read_text()
+    container_manager = launcher.with_name("container_manager.py").read_text()
     assert "deadline=stop_deadline" in code
     assert "run_deadline = invocation_started + args.duration" in code
     assert "stop_deadline = run_deadline - BOUNDED_SHUTDOWN_RESERVE_SECONDS" in code
     assert "run_deadline_monotonic" in code
-    assert "timeout --foreground --verbose --signal=KILL" in code
+    assert "timeout --foreground --verbose --signal=KILL" in container_manager
     assert "container_kill_deadline = stop_deadline + DAILY_STOP_GRACE_SECONDS" in code
     assert "_ask_operator(None, None, mosaic_preview=args.mosaic_preview," in code
     assert code.index("_ask_operator(None, None") < code.index("proc = subprocess.Popen(")

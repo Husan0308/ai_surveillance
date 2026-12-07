@@ -1,9 +1,14 @@
 from pathlib import Path
+import pytest
 
 SOURCE = Path(__file__).resolve().parents[1] / '.runtime/deepstream-fix5-generation-20261031/sources/apps/sample_apps/deepstream-app/six_live_monitor.c'
 PREVIEW = Path(__file__).resolve().parents[1] / '.runtime/deepstream-fix5-generation-20261031/sources/apps/sample_apps/deepstream-app/mosaic_preview_branch.c'
 REPRODUCER = Path(__file__).resolve().parents[1] / 'tests/native/fix5_inflight_reproducer.c'
 HARNESS = Path(__file__).resolve().parents[1] / 'tests/native/fix5_generation_harness.c'
+pytestmark = pytest.mark.skipif(
+    not SOURCE.is_file(),
+    reason='requires the preserved DeepStream native source bundle under ignored .runtime',
+)
 
 
 def function(source, start, end):

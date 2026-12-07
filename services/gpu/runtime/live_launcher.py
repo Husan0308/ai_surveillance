@@ -39,7 +39,9 @@ from services.shared.credential_redaction import (
     CredentialRedactor, child_environment_without_camera_secrets,
 )
 from services.gpu.runtime.telemetry_staging import StagedTelemetry
-from services.gpu.runtime.telemetry_receiver import NativeTelemetryReceiver, TelemetryPublisherLoop
+from services.gpu.runtime.telemetry_receiver import (
+    LatestTrackerFrameDispatcher, NativeTelemetryReceiver, TelemetryPublisherLoop,
+)
 from services.gpu.runtime.latency_diagnostics import LatencyRunCollector
 from services.camera_v11.mosaic_preview_ipc_v1 import (
     CONTAINER_MOSAIC_PREVIEW_DIR, CONTAINER_MOSAIC_PREVIEW_PATH,
@@ -880,33 +882,66 @@ def _pump_lines(proc: subprocess.Popen, redactor: CredentialRedactor,
                 diagnostics: ChildOutputDiagnostics,
                 telemetry_receiver: NativeTelemetryReceiver | None = None,
                 latency_collector: LatencyRunCollector | None = None) -> None:
-    if proc.stdout:
-        for line in proc.stdout:
-            safe = redactor.sanitize_child_output(line)
-            if latency_collector is not None:
-                latency_collector.ingest_child_line(safe)
-            if safe.startswith("SIX_TRACKER_FRAME "):
+    frame_dispatcher = None
+    if telemetry_receiver is not None:
+        frame_dispatcher = LatestTrackerFrameDispatcher(telemetry_receiver)
+        frame_dispatcher.start()
+    try:
+        if proc.stdout:
+            for line in proc.stdout:
+                safe = redactor.sanitize_child_output(line)
+                if latency_collector is not None:
+                    latency_collector.ingest_child_line(safe)
+                if not safe.strip():
+                    continue
+                # GStreamer/DeepStream log writers may interleave a prefixed
+                # PERF line with one structured native record. Recover the
+                # record marker before dispatch so a single prefix cannot make
+                # a valid frame/progress event invisible to telemetry.
+                for marker in ("SIX_TRACKER_FRAME ", "SIX_PROGRESS ",
+                               "SIX_PIPELINE ", "MOSAIC_PREVIEW_STATS ",
+                               "MOSAIC_LABEL_METADATA "):
+                    marker_at = safe.find(marker)
+                    if marker_at > 0:
+                        safe = safe[marker_at:]
+                        break
+                if safe.startswith("SIX_TRACKER_FRAME "):
+                    if frame_dispatcher is not None:
+                        frame_dispatcher.submit(safe)
+                    continue
+                # Consume native health heartbeats before optional diagnostics
+                # or telemetry work. Per-frame UI snapshots are handled by a
+                # bounded latest-only worker above.
+                accepted_progress = monitor.ingest(safe)
+                diagnostics.ingest(safe)
                 if telemetry_receiver is not None:
                     telemetry_receiver.ingest(safe)
-                continue
-            diagnostics.ingest(safe)
-            if telemetry_receiver is not None:
-                telemetry_receiver.ingest(safe)
-            if latency_collector is not None and safe.startswith("SIX_LATENCY_SAMPLE "):
-                # Bounded samples are retained for the private JSON report,
-                # rather than emitted as a per-sample terminal stream.
-                continue
-            accepted_progress = monitor.ingest(safe)
-            # The native per-source heartbeat is emitted six times per second;
-            # do not print a second status line for every camera sample. Keep
-            # the legacy PERF summary for terminals using older app binaries.
-            if accepted_progress and safe.startswith("**PERF:"):
-                snap = monitor.snapshot()
-                if snap["camera_fps"]:
-                    status = " ".join(f"{cam}={fps:.1f}fps"
-                                      for cam, fps in snap["camera_fps"].items())
-                    print(f"LIVE SOURCE FPS: {status}", flush=True)
-            print(safe, end="" if safe.endswith("\n") else "\n", flush=True)
+                if safe.startswith(("SIX_PROGRESS ", "SIX_PIPELINE ",
+                                    "MOSAIC_PREVIEW_STATS ", "MOSAIC_LABEL_METADATA ",
+                                    "ROOM_FALSE_PERSON_SUPPRESSED ")):
+                    # These structured heartbeats are consumed by the health,
+                    # diagnostic, and IPC paths above. Dumping six large JSON
+                    # rows per second plus per-second preview summaries and
+                    # blank lines to an interactive terminal is redundant and
+                    # can backpressure the stdout pump on unattended runs.
+                    continue
+                if latency_collector is not None and safe.startswith("SIX_LATENCY_SAMPLE "):
+                    # Bounded samples are retained for the private JSON report,
+                    # rather than emitted as a per-sample terminal stream.
+                    continue
+                # The native per-source heartbeat is emitted six times per
+                # second; avoid printing another status line per camera.
+                if accepted_progress and safe.startswith("**PERF:"):
+                    snap = monitor.snapshot()
+                    if snap["camera_fps"]:
+                        status = " ".join(f"{cam}={fps:.1f}fps"
+                                          for cam, fps in snap["camera_fps"].items())
+                        print(f"LIVE SOURCE FPS: {status}", flush=True)
+                print(safe, end="" if safe.endswith("\n") else "\n", flush=True)
+    finally:
+        if frame_dispatcher is not None and not frame_dispatcher.stop(timeout=5.0):
+            reason = frame_dispatcher.failure_code or "tracker_frame_worker_timeout"
+            print(f"TELEMETRY_DRAIN_ERROR {reason}", file=sys.stderr, flush=True)
 
 
 def _pump_camera_wall_lines(proc: subprocess.Popen, redactor: CredentialRedactor,

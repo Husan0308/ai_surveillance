@@ -7,7 +7,6 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing 
 from PySide6.QtCore import QSize, Qt, Signal, QSocketNotifier, QTimer, QRectF, Slot
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import QDialog, QFrame, QGridLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget

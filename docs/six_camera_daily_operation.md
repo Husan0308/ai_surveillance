@@ -10,6 +10,17 @@ Start:
 bash /home/apsidal/ai_surveillance-gate3j/scripts/six_camera_live/monitor.sh start
 ```
 
+The start command runs the idempotent rebuild helper before opening cameras. If
+the staged viewer hash already matches the manifest, this is a quick no-op. On
+a fresh checkout it makes a clean build from the preserved v1 source under
+`.runtime`, using the local DeepStream 9.1 build image, and updates only the
+staged viewer hash. It refuses to overwrite a different v2 candidate. The
+prior 800-second exit came from a stale native object file that still contained
+an 800-second alarm; the clean rebuild removes that stale object and verifies
+the alarm symbol is absent before pinning the new candidate. The accepted
+detector/model settings, camera config, and production asset manifest are not
+changed by this step.
+
 Stop from another terminal as the same user:
 
 ```bash
@@ -32,12 +43,14 @@ The start command verifies the pinned viewer SHA256 and the launcher verifies
 the batch-6 engine SHA256, camera ownership and current runtime preflight. No
 600-second test timer is used in daily mode. Startup still requires all six
 source FPS streams to become ready within 120 seconds; later lost/stale source
-progress stops monitoring. No automatic restart or login/boot service is installed.
+progress stops monitoring rather than reporting a false healthy state. No
+automatic restart or login/boot service is installed; start this command for
+each operating session and use `stop` for an intentional shutdown.
 
 Keep these existing production inputs in place:
 
 - `.runtime/full-stack-venv/` (supported PySide6 environment)
-- `.runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app` (staged person-filter viewer, SHA256 `a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6`)
+- `.runtime/six-camera-person-filter-v2/sources/apps/sample_apps/deepstream-app/deepstream-app` (clean-built person-filter viewer; hash pinned in `config/runtime-manifest.json`)
 - `.runtime/six-source-recorded-validation-20261024-r1/` (model/engine/labels)
 - `.runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt` (model mount paths)
 - `config/cameras.yaml` and its existing protected credential source
@@ -54,4 +67,9 @@ The 2026-10-30 acceptance report covers the previous viewer, not the current sta
 Core camera operation is accepted from the bounded production smoke test. Visual
 evidence and overlay acceptance remain separately scoped as documented there.
 
-The daily release is described by `config/runtime-manifest.json`. Its `staged_unvalidated` status must not be promoted until current six-camera, tracking, overlay, reconnect and soak evidence is recorded. Fix7C is a separate historical validation profile.
+The daily release is described by `config/runtime-manifest.json`. Its
+`staged_unvalidated` status must not be promoted until current six-camera,
+tracking, overlay, reconnect and soak evidence is recorded. The runtime
+monitor runs until the operator stops it; it may stop early only when its
+fail-closed source-health checks detect genuinely stale/missing camera progress.
+Fix7C is a separate historical validation profile.
