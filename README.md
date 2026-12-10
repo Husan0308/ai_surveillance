@@ -49,3 +49,5 @@ bash scripts/test.sh
 The test command runs Python syntax, shell syntax and the retained regression suite with the project interpreter and Qt offscreen. Historical evidence-dependent tests explicitly skip absent assets. Remaining opt-in validation tooling is not launched during daily monitoring. A passing offline test does not establish six-camera GPU performance or native acceptance. The architecture migration still requires a real runtime test on the supported host.
 
 Use `bash scripts/start.sh` and `bash scripts/stop.sh` as the only daily entry points. Runtime safeguards and the original detector/tracker behavior are preserved.
+
+Migration verification: the daily monitor shell script was checked with Bash syntax validation and a missing-viewer fail-closed test. Full regression, native compilation and physical-camera acceptance were not executed in this environment.

@@ -34,7 +34,7 @@ from src.runtime.deployment import local_health_urls
 RUNTIME = ROOT / '.runtime/six-camera-soak'
 MONITOR = ROOT / 'scripts/six_camera_live/monitor.sh'
 VIEWER = ROOT / '.runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app'
-MONITOR_HASH = '57db7f418185c5f990e80d1b33564229d349af879b02728ef58bae1511f73309'
+MONITOR_HASH = 'b6197506fd9f72ff89e148e1111acb94b279fbd1779d7460bc50db34b786b5cd'
 VIEWER_HASH = 'a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6'
 PARITY_LAUNCHER = ROOT / '.runtime/deepstream-fix6-upstream-20261031/host/services/gpu/runtime/live_launcher.py'
 PARITY_VIEWER = ROOT / '.runtime/deepstream-fix7c-live-20261101/deepstream-app'
