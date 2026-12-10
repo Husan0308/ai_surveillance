@@ -4,7 +4,7 @@ import stat
 
 import pytest
 
-from services.gpu.runtime.live_health import CAMERA_IDS, SourceFpsMonitor
+from src.runtime.live_health import CAMERA_IDS, SourceFpsMonitor
 
 
 def perf(values=None):
@@ -144,8 +144,8 @@ def test_native_progress_rejects_wrong_logical_mapping_and_fatal_metadata():
 
 def test_parent_output_pump_uses_native_progress_for_readiness():
     from io import StringIO
-    from services.gpu.runtime import live_launcher
-    from services.shared.credential_redaction import CredentialRedactor
+    from src.runtime import live_launcher
+    from src.camera.credential_redaction import CredentialRedactor
 
     lines = []
     for second, count in ((1, 20), (2, 40), (3, 60)):
@@ -220,7 +220,7 @@ def test_threshold_and_instrumentation_limits_are_explicit():
 
 def test_live_launcher_uses_monitor_before_and_during_timer():
     from pathlib import Path
-    launcher = Path(__file__).resolve().parents[1] / "services/gpu/runtime/live_launcher.py"
+    launcher = Path(__file__).resolve().parents[1] / "src/runtime/live_launcher.py"
     code = launcher.read_text()
     assert "deadline=stop_deadline" in code
     assert "run_deadline = invocation_started + args.duration" in code
@@ -242,7 +242,7 @@ def test_live_launcher_uses_monitor_before_and_during_timer():
 
 
 def test_operator_exit_error_includes_docker_run_status(monkeypatch):
-    from services.gpu.runtime import live_launcher
+    from src.runtime import live_launcher
 
     class Input:
         @staticmethod
@@ -261,8 +261,8 @@ def test_operator_exit_error_includes_docker_run_status(monkeypatch):
 
 
 def test_failure_report_is_private_bounded_and_redacted(tmp_path, monkeypatch):
-    from services.gpu.runtime import live_launcher
-    from services.shared.credential_redaction import CredentialRedactor
+    from src.runtime import live_launcher
+    from src.camera.credential_redaction import CredentialRedactor
 
     monkeypatch.setattr(live_launcher, "ROOT", tmp_path)
     redactor = CredentialRedactor()
@@ -348,8 +348,8 @@ def test_failure_report_is_private_bounded_and_redacted(tmp_path, monkeypatch):
 
 def test_child_output_pump_collects_only_redacted_gstreamer_diagnostics(capsys):
     from io import StringIO
-    from services.gpu.runtime import live_launcher
-    from services.shared.credential_redaction import CredentialRedactor
+    from src.runtime import live_launcher
+    from src.camera.credential_redaction import CredentialRedactor
 
     redactor = CredentialRedactor()
     redactor.add_credentials(
@@ -378,7 +378,7 @@ def test_child_output_pump_collects_only_redacted_gstreamer_diagnostics(capsys):
 
 
 def test_six_progress_records_are_not_classified_as_gstreamer_errors():
-    from services.gpu.runtime.live_launcher import ChildOutputDiagnostics
+    from src.runtime.live_launcher import ChildOutputDiagnostics
 
     diagnostics = ChildOutputDiagnostics()
     diagnostics.ingest(
@@ -394,7 +394,7 @@ def test_six_progress_records_are_not_classified_as_gstreamer_errors():
 
 
 def test_source_stall_diagnostic_is_disabled_by_default():
-    from services.gpu.runtime.live_launcher import ChildOutputDiagnostics
+    from src.runtime.live_launcher import ChildOutputDiagnostics
 
     diagnostics = ChildOutputDiagnostics()
     diagnostics.ingest(six_progress(0, 1_000_000_000, 20))
@@ -413,8 +413,8 @@ def test_source_stall_diagnostic_is_disabled_by_default():
 
 
 def test_opt_in_source_stall_diagnostic_is_bounded_and_redacts_event_text(monkeypatch):
-    from services.gpu.runtime.live_launcher import ChildOutputDiagnostics
-    from services.shared.credential_redaction import CredentialRedactor
+    from src.runtime.live_launcher import ChildOutputDiagnostics
+    from src.camera.credential_redaction import CredentialRedactor
 
     diagnostics = ChildOutputDiagnostics(
         source_stall_diagnostics=True,
@@ -471,7 +471,7 @@ def test_opt_in_source_stall_diagnostic_is_bounded_and_redacts_event_text(monkey
 
 
 def test_source_guard_failure_snapshot_keeps_counts_and_thresholds():
-    from services.gpu.runtime.live_launcher import ChildOutputDiagnostics
+    from src.runtime.live_launcher import ChildOutputDiagnostics
 
     mon = SourceFpsMonitor(min_fps=5.0, max_age_sec=15.0, min_consecutive=2)
     feed_native_round(mon, 1, [20] * 6)
@@ -490,7 +490,7 @@ def test_source_guard_failure_snapshot_keeps_counts_and_thresholds():
 
 
 def test_opt_in_diagnostic_distinguishes_gstreamer_severity_from_timeout_class():
-    from services.gpu.runtime.live_launcher import ChildOutputDiagnostics
+    from src.runtime.live_launcher import ChildOutputDiagnostics
 
     diagnostics = ChildOutputDiagnostics(source_stall_diagnostics=True)
     diagnostics.ingest("ERROR from src_elem0: simulated RTSP timeout")
@@ -506,7 +506,7 @@ def test_opt_in_diagnostic_distinguishes_gstreamer_severity_from_timeout_class()
 
 
 def test_tracker_metadata_is_not_retained_in_child_failure_diagnostics():
-    from services.gpu.runtime.live_launcher import ChildOutputDiagnostics
+    from src.runtime.live_launcher import ChildOutputDiagnostics
 
     diagnostics = ChildOutputDiagnostics()
     diagnostics.ingest(
@@ -522,8 +522,8 @@ def test_tracker_metadata_is_not_retained_in_child_failure_diagnostics():
 
 def test_camera_wall_output_is_captured_bounded_and_credential_redacted():
     from io import StringIO
-    from services.gpu.runtime import live_launcher
-    from services.shared.credential_redaction import CredentialRedactor
+    from src.runtime import live_launcher
+    from src.camera.credential_redaction import CredentialRedactor
 
     redactor = CredentialRedactor()
     redactor.add_credentials(
@@ -549,7 +549,7 @@ def test_camera_wall_output_is_captured_bounded_and_credential_redacted():
 
 
 def test_child_diagnostics_keep_bounded_tail_and_event_lines():
-    from services.gpu.runtime.live_launcher import ChildOutputDiagnostics
+    from src.runtime.live_launcher import ChildOutputDiagnostics
 
     diagnostics = ChildOutputDiagnostics(
         max_tail=2, max_events=1, max_errors=1, max_line_chars=20,

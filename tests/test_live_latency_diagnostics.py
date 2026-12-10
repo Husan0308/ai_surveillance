@@ -3,8 +3,8 @@ import os
 from pathlib import Path
 import time
 
-from services.gpu.runtime.latency_diagnostics import LatencyRunCollector
-from services.gpu.runtime import live_launcher as live
+from src.runtime.latency_diagnostics import LatencyRunCollector
+from src.runtime import live_launcher as live
 
 
 def _native_sample(source_id=0, *, latency=3.0, frame=9, pts=90, sample_ns=1000,
@@ -133,7 +133,7 @@ def test_qt_cross_clock_rows_are_not_joined_when_container_namespace_differs(tmp
 
 
 def test_private_latency_report_persists_success_and_failure_status(tmp_path):
-    from services.shared.credential_redaction import CredentialRedactor
+    from src.camera.credential_redaction import CredentialRedactor
 
     for status in ("completed", "failed"):
         directory = tmp_path / status

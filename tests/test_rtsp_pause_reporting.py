@@ -4,11 +4,11 @@ import stat
 import time
 from pathlib import Path
 
-from services.gpu.runtime.live_launcher import (
+from src.runtime.live_launcher import (
     ChildOutputDiagnostics,
     _write_rtsp_pause_run_report,
 )
-from services.shared.credential_redaction import CredentialRedactor
+from src.camera.credential_redaction import CredentialRedactor
 
 
 def _snapshot_line(source_id: int, **counts) -> str:
@@ -135,7 +135,7 @@ def test_report_preserves_zero_counters_and_incomplete_null_state(tmp_path: Path
 
 
 def test_report_reflects_correlated_qt_presentation_and_keeps_grid_scope_clear(tmp_path: Path):
-    from services.camera_v11.mosaic_preview_ipc_v1 import MOSAIC_CAMERA_IDS
+    from src.ipc.mosaic_preview_ipc_v1 import MOSAIC_CAMERA_IDS
 
     evidence_dir = tmp_path / "qt-evidence"
     evidence_dir.mkdir(mode=0o700)
@@ -208,7 +208,7 @@ def test_report_reflects_correlated_qt_presentation_and_keeps_grid_scope_clear(t
 
 
 def test_failure_report_also_retains_shutdown_counter_events(tmp_path: Path, monkeypatch):
-    from services.gpu.runtime import live_launcher as live
+    from src.runtime import live_launcher as live
 
     monkeypatch.setattr(live, "ROOT", tmp_path)
     diagnostics = ChildOutputDiagnostics()

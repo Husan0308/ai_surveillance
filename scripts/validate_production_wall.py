@@ -14,10 +14,10 @@ import time
 from PySide6.QtCore import QBuffer, QIODevice, QPoint, QRect, QThread, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication
-from services.frontend.app.main import MainWindow
-from services.camera_v11.mosaic_preview_ipc_v1 import MOSAIC_CAMERA_IDS, MOSAIC_STALE_AFTER_SEC
-from services.camera_v11.mosaic_preview_ipc_v1 import tile_rect
-from services.frontend.app.mosaic_preview import mosaic_frame_state
+from src.ui.main import MainWindow
+from src.ipc.mosaic_preview_ipc_v1 import MOSAIC_CAMERA_IDS, MOSAIC_STALE_AFTER_SEC
+from src.ipc.mosaic_preview_ipc_v1 import tile_rect
+from src.ui.mosaic_preview import mosaic_frame_state
 
 
 EXPECTED_FULLSCREEN_CAMERA_IDS = tuple(f"CAM-{index:02d}" for index in range(1, 7))

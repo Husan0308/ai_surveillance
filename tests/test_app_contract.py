@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from services.shared.deployment import load_deployment
+from src.runtime.deployment import load_deployment
 
 
 @pytest.fixture(autouse=True)
@@ -51,8 +51,8 @@ def test_invalid_port_fails_closed(monkeypatch, value):
 
 
 def test_ml_camera_only_health_and_no_historical_identity(tmp_path, monkeypatch):
-    from services.camera_v11.monitoring_telemetry_ipc_v1 import MonitoringTelemetryWriter, MonitoringTelemetryReader, offline_snapshot
-    import services.ml_service.app.main as ml
+    from src.ipc.monitoring_telemetry_ipc_v1 import MonitoringTelemetryWriter, MonitoringTelemetryReader, offline_snapshot
+    import src.runtime.ml.main as ml
     monkeypatch.setenv("SURVEILLANCE_ANALYTICS_ENABLED", "0")
     path = tmp_path / "monitor.json"
     payload = offline_snapshot()
@@ -77,8 +77,8 @@ def test_ml_camera_only_health_and_no_historical_identity(tmp_path, monkeypatch)
 
 
 def test_api_health_does_not_claim_ok_when_ml_disappears():
-    import services.api_service.app.main as api
-    from services.api_service.app.ml_client import MLServiceUnavailable
+    import src.runtime.api.main as api
+    from src.runtime.api.ml_client import MLServiceUnavailable
     class Client:
         async def health(self):
             raise MLServiceUnavailable("offline")
@@ -94,7 +94,7 @@ def test_api_health_does_not_claim_ok_when_ml_disappears():
 def test_camera_wall_has_no_video_network_fallback_and_overlay_uses_frame(monkeypatch, tmp_path):
     from PySide6.QtWidgets import QApplication
     from PySide6.QtGui import QImage
-    from services.frontend.app.camera_wall import CameraTile
+    from src.ui.camera_wall import CameraTile
     app = QApplication.instance() or QApplication([])
     monkeypatch.setenv("FRONTEND_USE_V11_SHARED_MEMORY", "0")
     monkeypatch.setenv("V11_UI_PREVIEW_PATH_CAM02", str(tmp_path / "missing.bin"))

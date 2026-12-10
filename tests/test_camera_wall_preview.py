@@ -11,7 +11,7 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtCore import QSize
 from PySide6.QtWidgets import QApplication
 
-from services.frontend.app.camera_wall import CameraTile
+from src.ui.camera_wall import CameraTile
 
 
 @pytest.fixture(scope="module")
@@ -20,7 +20,7 @@ def app():
 
 
 def test_fullscreen_uses_full_shared_preview_without_stretching(app, monkeypatch, tmp_path):
-    from services.frontend.app import camera_wall
+    from src.ui import camera_wall
     from types import SimpleNamespace
     from PySide6.QtGui import QColor
 
@@ -95,7 +95,7 @@ def test_fullscreen_uses_full_shared_preview_without_stretching(app, monkeypatch
 
 
 def test_shared_preview_stale_frame_is_dropped_not_kept_visible(app, monkeypatch):
-    from services.frontend.app import camera_wall
+    from src.ui import camera_wall
 
     monkeypatch.setenv("FRONTEND_USE_V11_SHARED_MEMORY", "1")
     class EmptyPreviewReader:
@@ -131,7 +131,7 @@ def test_tracker_overlay_uses_dimensions_joined_from_current_preview_snapshot(
         app, monkeypatch, camera, source_width, source_height):
     from types import SimpleNamespace
 
-    from services.frontend.app import camera_wall
+    from src.ui import camera_wall
 
     monkeypatch.setenv("FRONTEND_USE_V11_SHARED_MEMORY", "1")
     pts = 987_654_321
@@ -194,8 +194,8 @@ def test_tracker_overlay_uses_dimensions_joined_from_current_preview_snapshot(
 
 
 def test_preview_stage_timing_and_one_shot_startup_capture(app, monkeypatch, tmp_path):
-    from services.camera_v11.ui_preview_ipc_v1 import PreviewFrameWriter
-    from services.frontend.app.camera_wall import PreviewFrameReader
+    from src.ipc.ui_preview_ipc_v1 import PreviewFrameWriter
+    from src.ui.camera_wall import PreviewFrameReader
     from PySide6.QtTest import QTest
 
     preview_path = tmp_path / "preview.bin"
@@ -242,7 +242,7 @@ def test_preview_stage_timing_and_one_shot_startup_capture(app, monkeypatch, tmp
         assert row["t7c_qimage_created_monotonic_ns"] <= row["t7d_qimage_draw_begin_monotonic_ns"]
         assert row["t7d_qimage_draw_begin_monotonic_ns"] <= row["t7e_scale_completed_monotonic_ns"]
         assert row["t7e_scale_completed_monotonic_ns"] <= row["t7f_overlay_completed_monotonic_ns"]
-        from services.frontend.app.camera_wall import _flush_timing_handles
+        from src.ui.camera_wall import _flush_timing_handles
         _flush_timing_handles()
         paint = __import__("json").loads(timing_path.read_text().splitlines()[-1])
         assert paint["t8_ui_paint_monotonic_ns"] >= paint["t7f_overlay_completed_monotonic_ns"]

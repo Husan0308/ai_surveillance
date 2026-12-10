@@ -4,8 +4,8 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from services.api_service.app.ml_client import MLServiceUnavailable
-from services.camera_v11.monitoring_telemetry_ipc_v1 import (
+from src.runtime.api.ml_client import MLServiceUnavailable
+from src.ipc.monitoring_telemetry_ipc_v1 import (
     DEFAULT_CAMERA_IDS,
     MonitoringTelemetryReader,
     MonitoringTelemetryWriter,
@@ -79,7 +79,7 @@ def written_snapshot(tmp_path: Path) -> dict:
 
 
 def test_ml_health_is_telemetry_only_and_legacy_data_routes_are_retired(tmp_path: Path, monkeypatch) -> None:
-    import services.ml_service.app.main as ml_main
+    import src.runtime.ml.main as ml_main
 
     path = tmp_path / "telemetry.json"
     MonitoringTelemetryWriter(path).publish(live_payload())
@@ -106,7 +106,7 @@ def test_ml_health_is_telemetry_only_and_legacy_data_routes_are_retired(tmp_path
 
 
 def test_ml_process_stays_healthy_when_one_camera_stage_is_offline(tmp_path: Path, monkeypatch) -> None:
-    import services.ml_service.app.main as ml_main
+    import src.runtime.ml.main as ml_main
 
     payload = live_payload()
     payload["cameras"][4]["online"] = False
@@ -126,7 +126,7 @@ def test_ml_process_stays_healthy_when_one_camera_stage_is_offline(tmp_path: Pat
 
 
 def test_ml_readiness_fails_closed_when_stage_age_missing(tmp_path: Path, monkeypatch) -> None:
-    import services.ml_service.app.main as ml_main
+    import src.runtime.ml.main as ml_main
 
     payload = live_payload()
     payload["cameras"][0].pop("age_since_last_tracker_output_ms")
@@ -141,7 +141,7 @@ def test_ml_readiness_fails_closed_when_stage_age_missing(tmp_path: Path, monkey
 
 
 def test_ml_stage_freshness_rejects_nonfinite_and_boolean_ages():
-    from services.ml_service.app.main import _camera_stages_fresh
+    from src.runtime.ml.main import _camera_stages_fresh
 
     row = live_payload()["cameras"][0]
     assert _camera_stages_fresh(row)
@@ -170,7 +170,7 @@ class FakeMLClient:
 
 
 def test_api_health_proxy_and_retired_analytics_routes(tmp_path: Path) -> None:
-    import services.api_service.app.main as api_main
+    import src.runtime.api.main as api_main
 
     snapshot = written_snapshot(tmp_path)
     with TestClient(api_main.app) as client:
@@ -190,7 +190,7 @@ def test_api_health_proxy_and_retired_analytics_routes(tmp_path: Path) -> None:
 
 
 def test_api_health_reports_unavailable_ml_without_false_readiness() -> None:
-    import services.api_service.app.main as api_main
+    import src.runtime.api.main as api_main
 
     with TestClient(api_main.app) as client:
         client.app.state.ml_client = FakeMLClient(error="connection refused")

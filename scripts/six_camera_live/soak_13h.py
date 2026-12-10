@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ROOT_TEXT = str(ROOT)
 if ROOT_TEXT not in sys.path:
     sys.path.insert(0, ROOT_TEXT)
-from services.shared.deployment import local_health_urls
+from src.runtime.deployment import local_health_urls
 
 RUNTIME = ROOT / '.runtime/six-camera-soak'
 MONITOR = ROOT / 'scripts/six_camera_live/monitor.sh'
@@ -1903,7 +1903,7 @@ def start(*, parity=False):
                         'source_provenance_verdict': 'UNKNOWN' if parity else None,
                         'candidate_source_snapshot_sha256': None,
                         'execution_path': ('Fix 7F launcher -> Fix 7C viewer' if parity else
-                                           'scripts/six_camera_live/monitor.sh -> services.gpu.runtime.live_launcher --run --monitor'),
+                                           'scripts/six_camera_live/monitor.sh -> src.runtime.live_launcher --run --monitor'),
                         'pipeline': pipeline,
                         'execution_path_detail': ('Fix 7C viewer + Fix 7F launcher' if parity else
                                                   'monitor.sh -> production live_launcher'),

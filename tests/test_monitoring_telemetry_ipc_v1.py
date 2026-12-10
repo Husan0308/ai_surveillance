@@ -7,7 +7,7 @@ from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
-from services.camera_v11.monitoring_telemetry_ipc_v1 import (
+from src.ipc.monitoring_telemetry_ipc_v1 import (
     DEFAULT_CAMERA_IDS,
     MAX_SNAPSHOT_BYTES,
     MonitoringTelemetryReader,

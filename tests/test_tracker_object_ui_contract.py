@@ -3,7 +3,7 @@ from __future__ import annotations
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QApplication
 
-from services.frontend.app.camera_wall import (
+from src.ui.camera_wall import (
     CameraTile,
     bbox_coordinate_dimensions,
     snapshot_bbox_coordinate_dimensions,

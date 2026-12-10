@@ -18,7 +18,7 @@ except ModuleNotFoundError:
 else:
     QT_AVAILABLE = True
 
-from services.camera_v11.mosaic_preview_ipc_v1 import (
+from src.ipc.mosaic_preview_ipc_v1 import (
     FullscreenPreviewSlot,
     MOSAIC_CAMERA_IDS,
     MOSAIC_FULLSCREEN_HEIGHT,
@@ -34,14 +34,14 @@ from services.camera_v11.mosaic_preview_ipc_v1 import (
     tile_rect,
     wall_feature_enabled,
 )
-from services.gpu.runtime.live_config import CAMERAS, CHANNELS
-from services.camera_v11.mosaic_preview_ipc_v1 import LatestFrameMailbox
-from services.camera_v11.ui_preview_ipc_v1 import (
+from src.detection.live_config import CAMERAS, CHANNELS
+from src.ipc.mosaic_preview_ipc_v1 import LatestFrameMailbox
+from src.ipc.ui_preview_ipc_v1 import (
     HEADER_SIZE_V5, HEADER_V4, HEADER_V5_EXT, PreviewFrameWriter,
 )
 
 if QT_AVAILABLE:
-    from services.frontend.app.mosaic_preview import (
+    from src.ui.mosaic_preview import (
         MosaicPreviewFrame,
         _MosaicReaderThread,
         MosaicTileAdapter,
@@ -264,8 +264,8 @@ def test_single_mosaic_reader_recovers_when_restarted_sequence_repeats(tmp_path)
 @pytest.mark.skipif(not QT_AVAILABLE, reason="PySide6 QImage is unavailable in this environment")
 def test_mosaic_qt_latency_evidence_is_composite_scoped_and_rate_limited(
         tmp_path, app, monkeypatch, wait_for_qt_paint_ack):
-    import services.frontend.app.camera_wall as camera_wall
-    from services.frontend.app.camera_wall import CameraTile, _flush_timing_handles
+    import src.ui.camera_wall as camera_wall
+    from src.ui.camera_wall import CameraTile, _flush_timing_handles
 
     output = tmp_path / "qt-latency.jsonl"
     monkeypatch.setenv("CAMERA_WALL_PREVIEW_LATENCY_LOG", str(output))
@@ -322,8 +322,8 @@ def test_mosaic_qt_latency_evidence_is_composite_scoped_and_rate_limited(
 @pytest.mark.skipif(not QT_AVAILABLE, reason="PySide6 QImage is unavailable in this environment")
 def test_qt_latency_capture_is_bounded_and_records_actual_painted_composite_rate(
         tmp_path, app, monkeypatch, wait_for_qt_paint_ack):
-    import services.frontend.app.camera_wall as camera_wall
-    from services.frontend.app.camera_wall import CameraTile, _flush_timing_handles
+    import src.ui.camera_wall as camera_wall
+    from src.ui.camera_wall import CameraTile, _flush_timing_handles
 
     output = tmp_path / "qt-latency.jsonl"
     monkeypatch.setenv("CAMERA_WALL_PREVIEW_LATENCY_LOG", str(output))
@@ -377,7 +377,7 @@ def test_qt_latency_capture_is_bounded_and_records_actual_painted_composite_rate
 
 @pytest.mark.skipif(not QT_AVAILABLE, reason="PySide6 QImage is unavailable in this environment")
 def test_mosaic_latency_evidence_remains_disabled_without_output_opt_in(app, monkeypatch):
-    from services.frontend.app.camera_wall import CameraTile
+    from src.ui.camera_wall import CameraTile
 
     monkeypatch.delenv("CAMERA_WALL_PREVIEW_LATENCY_LOG", raising=False)
     tile = CameraTile("CAM-05", mosaic_backed_preview=True)
@@ -401,8 +401,8 @@ def test_mosaic_fullscreen_reads_fresh_selected_1080p_frames_and_releases_reques
         app, monkeypatch, tmp_path):
     from types import SimpleNamespace
 
-    from services.frontend.app import camera_wall
-    from services.frontend.app.camera_wall import CameraTile
+    from src.ui import camera_wall
+    from src.ui.camera_wall import CameraTile
 
     preview_path = tmp_path / "fullscreen-v1.bin"
     request_path = tmp_path / "fullscreen-request-v1"
@@ -491,7 +491,7 @@ def test_wall_mode_is_opt_in_and_existing_per_camera_mode_remains_default(monkey
     assert wall_feature_enabled("1") is True
     assert wall_feature_enabled("true") is False
 
-    source = (ROOT / "services/frontend/app/camera_wall.py").read_text(encoding="utf-8")
+    source = (ROOT / "src/ui/camera_wall.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     wall = next(node for node in tree.body if isinstance(node, ast.ClassDef)
                 and node.name == "CameraWall")
@@ -506,7 +506,7 @@ def test_wall_mode_is_opt_in_and_existing_per_camera_mode_remains_default(monkey
                      and node.name == "__init__")
     assert "None if self.mosaic_backed_preview else PreviewFrameReader" in ast.unparse(tile_init)
     assert "_MosaicReaderThread" in ast.unparse(init)
-    main_source = (ROOT / "services/frontend/app/main.py").read_text(encoding="utf-8")
+    main_source = (ROOT / "src/ui/main.py").read_text(encoding="utf-8")
     assert "mosaic_backed_preview=self.mosaic_wall_enabled" in main_source
     assert 'mosaic_preview_path=os.getenv("V11_UI_MOSAIC_PREVIEW_PATH", MOSAIC_PREVIEW_PATH)' in main_source
     assert "feature_enabled() and not self.mosaic_wall_enabled" in main_source

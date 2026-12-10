@@ -6,9 +6,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication, QWidget
 
-from services.frontend.app import api_client as api_client_module
-from services.frontend.app import main as main_module
-from services.frontend.app.config import FrontendSettings
+from src.ui import api_client as api_client_module
+from src.ui import main as main_module
+from src.ui.config import FrontendSettings
 
 
 def _app():

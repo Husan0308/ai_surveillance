@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "model": "PeopleNet 2.6.3",
+  "precision": "FP16",
+  "batch_size": 6,
+  "class_id": 0,
+  "tracker": "NvDCF",
+  "validation_status": "native_assets_required_not_live_validated",
+  "infer_config": "infer_config.txt",
+  "engine_sha256": "3b75d51182b9f4679c328ac339e5d063dde681874f83e388792a933f34e9e3d2",
+  "viewer_sha256": "a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6",
+  "viewer_path": ".runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app",
+  "legacy_models_root": ".runtime/six-source-recorded-validation-20261024-r1",
+  "legacy_infer_config": ".runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt",
+  "notes": "Restore the exact authorized model, labels, engine, and inference config privately. Engine is platform-specific; do not bypass pinned checks."
+}

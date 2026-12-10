@@ -182,7 +182,7 @@ def test_fix7c_stop_uses_exact_candidate_launcher():
 
 
 def test_fix7c_uses_reviewed_six_camera_mapping():
-    from services.gpu.runtime.live_config import CAMERAS, CHANNELS
+    from src.detection.live_config import CAMERAS, CHANNELS
     assert CAMERAS == ('CAM-01', 'CAM-02', 'CAM-03', 'CAM-04', 'CAM-05', 'CAM-06')
     assert CHANNELS == (101, 201, 301, 601, 501, 401)
 

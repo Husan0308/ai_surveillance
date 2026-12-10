@@ -7,7 +7,7 @@ from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import QApplication, QDialog
 
 from scripts.validate_production_wall import assess_temporal_tracking
-from services.frontend.app.camera_wall import _FullscreenVideoLabel
+from src.ui.camera_wall import _FullscreenVideoLabel
 
 
 def _person(track_id: int, x: int, *, camera_id="CAM-03", source_id=2,

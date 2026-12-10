@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import threading
 import pytest
 from scripts import native_shutdown_diagnostics as diag
-from services.gpu.runtime import live_launcher as live
+from src.runtime import live_launcher as live
 
 
 def bundle(tmp_path):

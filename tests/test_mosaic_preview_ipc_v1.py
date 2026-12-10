@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from services.camera_v11.mosaic_preview_ipc_v1 import (
+from src.ipc.mosaic_preview_ipc_v1 import (
     DEFAULT_PUBLISH_RATE_FPS,
     MOSAIC_HEIGHT,
     MOSAIC_PAYLOAD_SIZE,
@@ -26,7 +26,7 @@ from services.camera_v11.mosaic_preview_ipc_v1 import (
     pack_bgrx_rows,
     tile_rect,
 )
-from services.camera_v11.ui_preview_ipc_v1 import (
+from src.ipc.ui_preview_ipc_v1 import (
     HEADER_SIZE,
     HEADER_V4,
     HEADER_V5_EXT,

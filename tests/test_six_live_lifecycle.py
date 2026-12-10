@@ -10,8 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from services.gpu.runtime import live_launcher as live
-from services.gpu.runtime.live_config import CAMERAS, CHANNELS, Camera
+from src.runtime import live_launcher as live
+from src.detection.live_config import CAMERAS, CHANNELS, Camera
 
 ASK_OPERATOR = live._ask_operator
 
@@ -206,7 +206,7 @@ labelfile-path=/models/labels
 
 
 def assert_released(state):
-    from services.shared.source_ownership import SourceOwnership
+    from src.camera.source_ownership import SourceOwnership
     assert not (state.root / "ipc/preview.bin").exists()
     with SourceOwnership(CAMERAS, state.root / ".runtime/camera-owner-locks"):
         pass
@@ -240,7 +240,7 @@ def test_time_spent_confirming_does_not_extend_deadline(runner):
 
 
 def test_ml_telemetry_is_explicit_opt_in_and_uses_test_owned_ipc(runner, monkeypatch):
-    from services.gpu.runtime.telemetry_staging import StagedTelemetry
+    from src.runtime.telemetry_staging import StagedTelemetry
 
     telemetry_dir = runner.root / "private-telemetry"
     telemetry_dir.mkdir(mode=0o700)
@@ -423,7 +423,7 @@ def daily(runner, monkeypatch):
 
 
 def assert_daily_released(state):
-    from services.shared.source_ownership import SourceOwnership
+    from src.camera.source_ownership import SourceOwnership
     assert not (state.root / "ipc/preview.bin").exists()
     assert state.gui.poll() is not None
     with SourceOwnership(CAMERAS, state.root / ".runtime/camera-owner-locks"):
@@ -681,7 +681,7 @@ def test_daily_gui_uses_supported_main_wall_without_camera_secrets(tmp_path, mon
     monkeypatch.setattr(live.subprocess, "Popen", lambda argv, **kwargs: calls.append((argv, kwargs)))
     live._start_camera_wall()
     argv, options = calls[0]
-    assert argv == [str(tmp_path / "venv/bin/python"), "-m", "services.frontend.app.main"]
+    assert argv == [str(tmp_path / "venv/bin/python"), "-m", "src.ui.main"]
     assert options["env"]["V11_UI_MOSAIC_WALL_ENABLED"] == "1"
     assert "V11_UI_FULLSCREEN_SEQUENCE_OUTPUT" not in options["env"]
     assert "V11_UI_FULLSCREEN_CAPTURE_MODE" not in options["env"]
@@ -712,7 +712,7 @@ def test_opt_in_fullscreen_verifier_replaces_the_single_wall_process(tmp_path, m
     assert argv == [str(tmp_path / "venv/bin/python"), "-m",
                     "scripts.validate_production_wall", "--output", str(output),
                     "--fullscreen-sequence", "--capture-mode", "qt-widget"]
-    assert "services.frontend.app.main" not in argv
+    assert "src.ui.main" not in argv
     assert options["env"]["V11_UI_MOSAIC_WALL_ENABLED"] == "1"
     assert options["env"]["V11_UI_FULLSCREEN_SEQUENCE_OUTPUT"] == str(output)
     assert options["env"]["V11_UI_FULLSCREEN_CAPTURE_MODE"] == "qt-widget"

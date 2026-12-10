@@ -8,9 +8,9 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from scripts import validate_production_wall as capture
-from services.camera_v11.mosaic_preview_ipc_v1 import MOSAIC_CAMERA_IDS
-from services.frontend.app.camera_wall import CameraWall
-from services.frontend.app import mosaic_preview
+from src.ipc.mosaic_preview_ipc_v1 import MOSAIC_CAMERA_IDS
+from src.ui.camera_wall import CameraWall
+from src.ui import mosaic_preview
 
 
 @pytest.fixture(scope="module")
@@ -520,7 +520,7 @@ def test_failed_fullscreen_request_is_reported_and_does_not_open_dialog(grid, mo
     grid.publish()
     tile = grid.wall.tiles["CAM-02"]
     monkeypatch.setattr(
-        "services.frontend.app.camera_wall._set_fullscreen_preview_request",
+        "src.ui.camera_wall._set_fullscreen_preview_request",
         lambda *_args, **_kwargs: False,
     )
     assert tile._open_fullscreen() is False
@@ -530,7 +530,7 @@ def test_failed_fullscreen_request_is_reported_and_does_not_open_dialog(grid, mo
 
 
 def test_pre_request_fullscreen_slot_frame_is_rejected(grid, monkeypatch):
-    from services.frontend.app import camera_wall as camera_wall_module
+    from src.ui import camera_wall as camera_wall_module
 
     tile = grid.wall.tiles["CAM-01"]
     tile.current_image = QImage(640, 360, QImage.Format.Format_RGB32)

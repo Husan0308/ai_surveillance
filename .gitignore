@@ -44,3 +44,8 @@ artifacts/
 /experiments/
 .pytest_cache/
 .coverage
+
+# Models are restored privately, not committed as generated weights or engines.
+/models/*
+!/models/manifest.json
+/native/deepstream/build/

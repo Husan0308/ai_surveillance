@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from services.camera_v11.tracked_object_ipc_v1 import read_camera_snapshot, read_snapshot
+from src.tracking.tracked_object_ipc_v1 import read_camera_snapshot, read_snapshot
 
 
 def _snapshot(camera="CAM-01", frame=100, pts=123456789, **changes):

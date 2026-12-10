@@ -4,7 +4,7 @@ import os
 import stat
 import subprocess
 
-from services.shared.credential_redaction import child_environment_without_camera_secrets
+from src.camera.credential_redaction import child_environment_without_camera_secrets
 
 
 # These are read-only observations while gdb has stopped every inferior thread.

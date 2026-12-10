@@ -4,12 +4,12 @@ import json
 import os
 import time
 
-from services.camera_v11.monitoring_telemetry_ipc_v1 import MonitoringTelemetryReader
-from services.camera_v11.tracked_object_ipc_v1 import read_camera_snapshot
-from services.gpu.runtime.telemetry_receiver import (
+from src.ipc.monitoring_telemetry_ipc_v1 import MonitoringTelemetryReader
+from src.tracking.tracked_object_ipc_v1 import read_camera_snapshot
+from src.runtime.telemetry_receiver import (
     NativeTelemetryReceiver, TelemetryPublisherLoop,
 )
-from services.gpu.runtime.telemetry_staging import StagedTelemetry
+from src.runtime.telemetry_staging import StagedTelemetry
 
 
 def test_isolated_mosaic_identity_is_captured_before_tiler_not_from_composite():
@@ -94,7 +94,7 @@ def _ready_input(receiver: NativeTelemetryReceiver, *, stamp: int,
 
 
 def _ml_health(snapshot, monkeypatch):
-    from services.ml_service.app import main as ml_main
+    from src.runtime.ml import main as ml_main
 
     monkeypatch.setattr(ml_main.telemetry, "read", lambda: snapshot)
     return ml_main.health()

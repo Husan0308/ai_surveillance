@@ -1,8 +1,8 @@
 """CPU-only bounded Qt presentation telemetry tests; no cameras or Qt app."""
 import json
 
-from services.frontend.app import camera_wall as camera_wall_module
-from services.frontend.app.camera_wall import PaintTelemetryAccumulator
+from src.ui import camera_wall as camera_wall_module
+from src.ui.camera_wall import PaintTelemetryAccumulator
 from scripts.six_camera_live import soak_13h
 
 

@@ -60,6 +60,13 @@ case "${1:-}" in
       echo 'START BLOCKED: staged person-filter viewer is missing or changed; restore the pinned local candidate.' >&2
       exit 2
     fi
+    models_root="$monitor_root/.runtime/six-source-recorded-validation-20261024-r1"
+    infer_config="$monitor_root/.runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt"
+    # Portable local assets are selected explicitly by placing infer_config.txt in models/.
+    if [[ -f "$monitor_root/models/infer_config.txt" ]]; then
+      models_root="$monitor_root/models"
+      infer_config="$models_root/infer_config.txt"
+    fi
     fullscreen_args=()
     if ((verify_fullscreen)); then
       umask 077
@@ -83,17 +90,17 @@ case "${1:-}" in
       unset V11_UI_FULLSCREEN_SEQUENCE_OUTPUT V11_UI_FULLSCREEN_CAPTURE_MODE
     fi
     export SIX_LIVE_SUPPRESS_SHUTDOWN_PAUSE=1
-    exec "$monitor_python" -m services.gpu.runtime.live_launcher \
+    exec "$monitor_python" -m src.runtime.live_launcher \
       --run --monitor --authorize-physical-rtsp --network bridge \
-      --infer-config "$monitor_root/.runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt" \
-      --models-root "$monitor_root/.runtime/six-source-recorded-validation-20261024-r1" \
+      --infer-config "$infer_config" \
+      --models-root "$models_root" \
       --expected-engine-sha256 '3b75d51182b9f4679c328ac339e5d063dde681874f83e388792a933f34e9e3d2' \
       --mosaic-preview --mosaic-viewer-binary "$monitor_viewer" \
       --publish-ml-telemetry \
       "${fullscreen_args[@]}" "${duration_args[@]}"
     ;;
   stop)
-    exec "$monitor_python" -m services.gpu.runtime.live_launcher --stop-monitoring
+    exec "$monitor_python" -m src.runtime.live_launcher --stop-monitoring
     ;;
   *)
     echo 'Usage: bash scripts/six_camera_live/monitor.sh {start|stop}' >&2

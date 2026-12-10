@@ -2,7 +2,7 @@
 
 import base64
 
-from services.shared.credential_redaction import (
+from src.camera.credential_redaction import (
     CredentialRedactor,
     child_environment_without_camera_secrets,
 )

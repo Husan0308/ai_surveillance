@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from services.shared.runtime_python import preflight_python, runtime_python
+from src.runtime.runtime_python import preflight_python, runtime_python
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("runtime_foundation", ROOT / "scripts/runtime_foundation.py")
@@ -38,7 +38,7 @@ class InterpreterResolutionTest(unittest.TestCase):
 
     def test_missing_runtime_fails_without_fallback(self):
         self.python.unlink()
-        with self.assertRaisesRegex(ValueError, "setup_runtime"):
+        with self.assertRaisesRegex(ValueError, "setup"):
             runtime_python(self.root)
 
     def test_full_override_is_used(self):
@@ -65,7 +65,7 @@ class InterpreterResolutionTest(unittest.TestCase):
                     runtime_python(self.root)
 
     def test_preflight_uses_isolated_python_and_propagates_failure(self):
-        with patch("services.shared.runtime_python.subprocess.run") as run:
+        with patch("src.runtime.runtime_python.subprocess.run") as run:
             self.assertEqual(preflight_python(self.root), self.python)
             args = run.call_args.args[0]
             self.assertEqual(args[1], "-I")
@@ -96,7 +96,7 @@ class ShellResolutionTest(InterpreterResolutionTest):
         result = self.shell()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
-        self.assertIn("setup_runtime", result.stderr)
+        self.assertIn("setup", result.stderr)
         self.assertFalse(self.python.exists())
 
     def test_missing_required_modules_fail_closed(self):
@@ -123,7 +123,7 @@ class ShellResolutionTest(InterpreterResolutionTest):
         self.assertLess(launcher.index("sha256sum --check"), launcher.index("exec \"$monitor_python\""))
         self.assertIn("--expected-engine-sha256", launcher)
         self.assertIn("--authorize-physical-rtsp", launcher)
-        self.assertIn("-m services.gpu.runtime.live_launcher", launcher)
+        self.assertIn("-m src.runtime.live_launcher", launcher)
 
 
 class ImportOwnershipTest(unittest.TestCase):
@@ -195,7 +195,7 @@ class ImportOwnershipTest(unittest.TestCase):
 
     def test_no_active_trash_runtime_paths(self):
         # Search source, not historical docs/evidence or test fixtures.
-        for folder in ("services", "scripts"):
+        for folder in ("src", "scripts"):
             for path in (ROOT / folder).rglob("*"):
                 if path.suffix in (".py", ".sh"):
                     self.assertNotIn("/.local/share/" + "Trash/", path.read_text(), str(path))
@@ -208,10 +208,8 @@ class ImportOwnershipTest(unittest.TestCase):
         self.assertNotIn('"--upgrade"', source)
 
     def test_forbidden_platform_pin_is_rejected(self):
-        folder = self.root / "requirements"
-        folder.mkdir()
         for name in ("nvidia-cudnn-cu12", "cuda-bindings", "torch", "pygobject", "tensorrt"):
-            (folder / "runtime-host.lock.txt").write_text(f"{name}==1.0\n")
+            (self.root / "requirements.txt").write_text(f"{name}==1.0\n")
             with self.assertRaisesRegex(ValueError, "protected platform"):
                 read_pins(self.root)
 

@@ -34,7 +34,7 @@ def no_trash(path: Path) -> None:
 
 def pins(root: Path) -> dict[str, str]:
     result = dict(line.split("==", 1) for line in
-                  (root / "requirements/runtime-host.lock.txt").read_text().splitlines()
+                  (root / "requirements.txt").read_text().splitlines()
                   if line and not line.startswith("#"))
     for name in result:
         if name.startswith(("cuda", "nvidia", "tensorrt", "pygobject")) or name in (
@@ -132,7 +132,7 @@ def check(root: Path) -> dict:
             "system_site_packages": any(p == "/usr/lib/python3/dist-packages" for p in sys.path),
             "user_site_enabled": site.ENABLE_USER_SITE, "modules": modules,
             "gstreamer": gst_version, "python_gpu_bridge": False,
-            "requirements_sha256": sha(root / "requirements/runtime-host.lock.txt"),
+            "requirements_sha256": sha(root / "requirements.txt"),
             "camera_opened": False}
 
 

@@ -11,11 +11,11 @@ import tarfile
 import pytest
 import yaml
 
-from services.gpu.runtime.live_config import (
+from src.detection.live_config import (
     Camera, CAMERAS, CHANNELS, build_app_config, camera_uri,
     validate_infer_config, validate_model_files,
 )
-from services.gpu.runtime import live_launcher as launch
+from src.runtime import live_launcher as launch
 
 
 def cameras():
@@ -96,7 +96,7 @@ def test_rtsp_reconnect_interval_and_attempts_are_explicit_for_each_source():
 
 def test_existing_per_camera_low_latency_profile_reaches_deepstream_sources(tmp_path, monkeypatch):
     from dataclasses import replace
-    from services.shared.camera_config import load_settings
+    from src.camera.camera_config import load_settings
 
     rows = []
     for index, (camera_id, channel) in enumerate(zip(CAMERAS, CHANNELS, strict=True)):
@@ -283,7 +283,7 @@ def test_pixel_provenance_is_opt_in_and_requires_mosaic_branch(tmp_path):
 
 
 def test_normal_bridge_is_accepted_but_host_and_none_are_rejected(monkeypatch):
-    from services.gpu.runtime import live_launcher as module
+    from src.runtime import live_launcher as module
 
     class Result:
         returncode = 0
@@ -298,7 +298,7 @@ def test_normal_bridge_is_accepted_but_host_and_none_are_rejected(monkeypatch):
 
 
 def test_check_mode_never_starts_docker(monkeypatch, tmp_path, capsys):
-    from services.gpu.runtime import live_launcher as module
+    from src.runtime import live_launcher as module
 
     model_root = tmp_path / "models"
     for rel in (
@@ -337,7 +337,7 @@ def test_check_mode_never_starts_docker(monkeypatch, tmp_path, capsys):
 
 def test_run_requires_explicit_rtsp_authorization_not_custom_network_attestations(
         monkeypatch, tmp_path):
-    from services.gpu.runtime import live_launcher as module
+    from src.runtime import live_launcher as module
     model_root = tmp_path / "models"
     for rel in (
         "peopleNet/engines/known-b6.engine",

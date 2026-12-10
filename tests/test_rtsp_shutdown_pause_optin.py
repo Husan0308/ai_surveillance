@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from services.gpu.runtime import live_launcher as live
+from src.runtime import live_launcher as live
 
 
 def _mosaic_args(tmp_path: Path, *, suppress: bool = False) -> list[str]:

@@ -1,4 +1,4 @@
-from services.gpu.runtime.live_health import SourceFpsMonitor
+from src.runtime.live_health import SourceFpsMonitor
 
 
 def test_native_freshness_uses_oldest_required_stage():

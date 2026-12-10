@@ -67,7 +67,7 @@ def main() -> int:
     blockers = result["blockers"]
     gpu_id = 0
     try:
-        from services.shared.camera_config import load_settings
+        from src.camera.camera_config import load_settings
 
         import os
         config = Path(os.environ.get("CAMERA_CONFIG", "config/cameras.yaml"))
