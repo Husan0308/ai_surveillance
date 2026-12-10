@@ -16,6 +16,11 @@ soak = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(soak)
 
 
+def test_daily_monitor_and_viewer_hash_pins_match_local_files():
+    assert soak.digest(soak.MONITOR) == soak.MONITOR_HASH
+    assert soak.digest(soak.VIEWER) == soak.VIEWER_HASH
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     root = tmp_path / 'root'

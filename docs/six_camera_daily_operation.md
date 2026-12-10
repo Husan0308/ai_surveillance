@@ -1,8 +1,12 @@
 # Six-camera daily operation
 
-Run as the existing Ubuntu desktop user. These commands use the validated
-DeepStream 9.1 viewer, PeopleNet 2.6.3 FP16 batch-6 engine, stock NvDCF,
-camera configuration, credential resolver and main PySide6 Camera Wall.
+Run as the existing Ubuntu desktop user. These commands use the local,
+SHA-pinned six-camera person-filter viewer candidate, the PeopleNet 2.6.3 FP16
+batch-6 engine, stock NvDCF, camera configuration, credential resolver and
+main PySide6 Camera Wall. The candidate applies source-specific empty-floor and
+sofa false-person suppression before NvDCF; it does not change the detector
+configuration or accepted asset manifest. The previously accepted viewer is
+retained separately as the documented baseline/rollback artifact.
 
 Start:
 
@@ -28,8 +32,9 @@ cleanup is bounded to 20 seconds. The stop command waits up to 25 seconds and
 verifies the monitoring owner through the existing process lock and process
 start identity. Use the stop command rather than killing the launcher.
 
-The start command verifies the pinned viewer SHA256 and the launcher verifies
-the batch-6 engine SHA256, camera ownership and current runtime preflight. No
+The start command verifies the local person-filter viewer SHA256 and the
+launcher verifies the batch-6 engine SHA256, camera ownership and current
+runtime preflight. No
 600-second test timer is used in daily mode. Startup still requires all six
 source FPS streams to become ready within 120 seconds; later lost/stale source
 progress stops monitoring. No automatic restart or login/boot service is installed.
@@ -37,7 +42,9 @@ progress stops monitoring. No automatic restart or login/boot service is install
 Keep these existing production inputs in place:
 
 - `.runtime/full-stack-venv/` (supported PySide6 environment)
-- `.runtime/deepstream-rtsp-pause-suppression-reporting-20261030-r1/sources/apps/sample_apps/deepstream-app/deepstream-app` (promoted viewer, SHA256 `2602a28a191e3b8671e5e9e4d4fda1fc98d428b70b2d4235bfea8684c269483e`)
+- `.runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app` (daily monitor candidate, SHA256 `a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6`)
+- `.runtime/six-camera-person-filter-v1/CANDIDATE.json` (candidate purpose and base/config/engine hashes)
+- `.runtime/deepstream-rtsp-pause-suppression-reporting-20261030-r1/sources/apps/sample_apps/deepstream-app/deepstream-app` (accepted baseline viewer, SHA256 `2602a28a191e3b8671e5e9e4d4fda1fc98d428b70b2d4235bfea8684c269483e`)
 - `.runtime/six-source-recorded-validation-20261024-r1/` (model/engine/labels)
 - `.runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt` (model mount paths)
 - `config/cameras.yaml` and its existing protected credential source

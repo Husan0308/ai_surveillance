@@ -10,7 +10,7 @@ User=apsidal
 Group=apsidal
 WorkingDirectory=/home/apsidal/ai_surveillance-gate3j
 EnvironmentFile=-/etc/ai-surveillance/backend.env
-ExecStart=/usr/bin/env API_HOST=127.0.0.1 API_PORT=8100 ML_HOST=127.0.0.1 ML_PORT=8001 ML_SERVICE_URL=http://127.0.0.1:8001 PYTHON_DOTENV_DISABLED=1 /home/apsidal/ai_surveillance-gate3j/.runtime/full-stack-venv/bin/python -B -m services.ml_service.app.main
+ExecStart=/usr/bin/env ML_HOST=127.0.0.1 ML_PORT=8101 PYTHON_DOTENV_DISABLED=1 /home/apsidal/ai_surveillance-gate3j/.runtime/full-stack-venv/bin/python -B -m services.ml_service.app.main
 Restart=on-failure
 RestartSec=10s
 TimeoutStopSec=15s

@@ -30,8 +30,13 @@ def test_backend_order_and_bounded_failure_restarts():
         assert service["Service"]["Restart"] == "on-failure"
         assert service["Unit"]["StartLimitBurst"] == "3"
         assert service["Unit"]["StartLimitIntervalSec"] == "300"
-        assert "API_HOST=127.0.0.1" in service["Service"]["ExecStart"]
-        assert "ML_HOST=127.0.0.1" in service["Service"]["ExecStart"]
+    assert "API_HOST=127.0.0.1" in api["Service"]["ExecStart"]
+    assert "API_PORT=8100" in api["Service"]["ExecStart"]
+    assert "ML_SERVICE_URL=http://127.0.0.1:8101" in api["Service"]["ExecStart"]
+    assert "ML_HOST=127.0.0.1" not in api["Service"]["ExecStart"]
+    assert "ML_HOST=127.0.0.1" in ml["Service"]["ExecStart"]
+    assert "ML_PORT=8101" in ml["Service"]["ExecStart"]
+    assert "8001" not in api["Service"]["ExecStart"] + ml["Service"]["ExecStart"]
 
 
 def test_monitor_intentional_stop_and_missing_x11_are_guarded():

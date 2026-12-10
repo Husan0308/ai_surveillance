@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from health import assess, fetch
+from health import assess, fetch, local_health_urls
 
 MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 CAMERA_FIELDS = ('camera_id', 'online', 'current_state', 'source_fps',
@@ -104,7 +104,8 @@ def process_sample(role, pid, previous, now):
 def snapshot(trial_elapsed, previous=None):
     if previous is None:
         previous = {}
-    api, ml = fetch('http://127.0.0.1:8100/health'), fetch('http://127.0.0.1:8001/health')
+    api_url, ml_url = local_health_urls()
+    api, ml = fetch(api_url), fetch(ml_url)
     props_raw = run_command(['systemctl', '--user', 'show', 'ai-surveillance-monitor.service',
                              '--property=ActiveState', '--property=ActiveEnterTimestampMonotonic',
                              '--property=NRestarts', '--property=MainPID'])

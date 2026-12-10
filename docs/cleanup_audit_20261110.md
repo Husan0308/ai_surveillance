@@ -195,6 +195,41 @@ Offline checks show the canonical daily path and its guards remain wired. They
 do not prove live detection, tracking, overlay alignment, or 24/7 behavior.
 Mosaic IPC v4 still cannot prove exact per-tile source-frame identity; temporal
 tracking and per-tile overlay correctness remain separate acceptance items.
+
+## Revalidation and cleanup addendum — 2026-12-10
+
+The retained daily monitor now selects the hash-pinned local person-filter
+candidate described in `docs/six_camera_daily_operation.md`; the accepted
+baseline viewer remains preserved separately. The previous monitor lifecycle
+test still expected the older viewer path and hash, and the GPU boundary test
+asserted CLI flags that do not exist in the current launcher. Those tests were
+updated to assert the current candidate pin and actual physical-source, engine,
+display, network, and NVR preflights. No runtime guard was removed.
+
+`pytest.ini` now confines pytest discovery to `tests/` and
+`deploy/six-camera-24x7/`, while excluding the preserved `repo/` snapshot and
+`.runtime/` artifacts. Without that scope, pytest recursed into the nested
+snapshot and attempted to collect unrelated upstream test trees. The complete
+scoped suite passes 663 tests. Python syntax, shell syntax, project runtime
+preflight, launcher `--check`, and package consistency also pass. The one
+FastAPI/Starlette TestClient deprecation warning comes from the installed
+dependency stack; it does not fail tests.
+
+The optional deployment health service, trial sampler, 18-minute validator,
+and 13-hour soak were also found to contain stale ML port 8001 checks. They now
+resolve API/ML health endpoints through `services.shared.deployment`, whose
+defaults are 8100/8101. The staged systemd units and installation/trial docs
+use the same contract. Regression coverage verifies configured port overrides
+and the unit values. Port 8000 remains owned by the separate AutoMagicCalib
+service.
+
+The unused `.amc_sitecustomize_target.py` shim and obsolete
+`ARCHITECTURE_V2.md` / `YOLO26M_DEEPSTREAM91_PERSON.md` documents were removed
+from the active project tree. They depended on a separate AMC project path or
+an old external YOLO/TensorRT 8.6 checkout and were not referenced by the daily
+application. This does not stop, move, or reconfigure the separate AMC service.
+Runtime recordings, nested source snapshots, model artifacts, environment
+backups, and private cleanup evidence were preserved.
 ## Exact current modified tracked paths
 
 These 37 paths are currently modified relative to HEAD; several were already

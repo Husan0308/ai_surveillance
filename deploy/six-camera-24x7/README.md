@@ -14,7 +14,7 @@ The optional `/etc/ai-surveillance/backend.env` can carry the existing `SURVEILL
    sudo systemctl daemon-reload
    ```
 
-3. Confirm each standalone PID still belongs to the previously recorded service and stop those two owned processes gracefully. Confirm ports 8001 and 8100 are free. Do not signal a PID whose identity changed. Only then enable and start the system units:
+3. Confirm each standalone PID still belongs to the previously recorded service and stop those two owned processes gracefully. Confirm ports 8101 and 8100 are free. Do not signal a PID whose identity changed. Only then enable and start the system units:
 
    ```bash
    sudo systemctl enable --now ai-surveillance-ml.service ai-surveillance-api.service

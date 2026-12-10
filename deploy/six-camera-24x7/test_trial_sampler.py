@@ -10,6 +10,28 @@ import trial_sampler as sampler
 import reliability_summary as summary
 
 
+def test_health_urls_follow_shared_surveillance_port_settings(monkeypatch):
+    monkeypatch.setenv('API_HOST', '127.0.0.1')
+    monkeypatch.setenv('ML_HOST', '127.0.0.1')
+    monkeypatch.setenv('API_PORT', '18100')
+    monkeypatch.setenv('ML_PORT', '18101')
+    monkeypatch.delenv('ML_SERVICE_URL', raising=False)
+    monkeypatch.delenv('FRONTEND_API_BASE_URL', raising=False)
+    assert sampler.local_health_urls() == (
+        'http://127.0.0.1:18100/health',
+        'http://127.0.0.1:18101/health',
+    )
+
+
+def test_staged_backend_units_use_amc_safe_surveillance_ports():
+    api_unit = (HERE / 'ai-surveillance-api.service').read_text()
+    ml_unit = (HERE / 'ai-surveillance-ml.service').read_text()
+    assert 'API_PORT=8100' in api_unit
+    assert 'ML_SERVICE_URL=http://127.0.0.1:8101' in api_unit
+    assert 'ML_PORT=8101' in ml_unit
+    assert '8001' not in api_unit + ml_unit
+
+
 def test_gpu_values_and_bad_data():
     assert sampler.parse_gpu('40, 123, 4000')['free_mib'] == 4000
     for value in (None, '', 'nan, 0, 1', '101, 1, 1', '0, -1, 0'):

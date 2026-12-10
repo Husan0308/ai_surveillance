@@ -4,6 +4,8 @@ Description=AI Surveillance health snapshot
 [Service]
 Type=oneshot
 WorkingDirectory=/home/apsidal/ai_surveillance-gate3j
+EnvironmentFile=-/etc/ai-surveillance/backend.env
+Environment=PYTHON_DOTENV_DISABLED=1
 ExecStart=/home/apsidal/ai_surveillance-gate3j/.runtime/full-stack-venv/bin/python -B /home/apsidal/ai_surveillance-gate3j/deploy/six-camera-24x7/health.py
 TimeoutStartSec=15s
 UMask=0077

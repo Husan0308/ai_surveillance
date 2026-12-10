@@ -1135,13 +1135,15 @@ def test_camera_lock_check_does_not_replace_or_delete_owned_lock(tmp_path, monke
     assert path.read_text() == "preserve owner evidence"
 
 
-def test_monitor_script_pins_the_fullscreen_source_selection_build():
+def test_monitor_script_pins_the_local_person_filter_viewer_and_fullscreen_options():
     from pathlib import Path
 
     script = (Path(__file__).resolve().parents[1] / "scripts/six_camera_live/monitor.sh")
     text = script.read_text(encoding="utf-8")
-    assert ".runtime/deepstream-rtsp-pause-suppression-reporting-20261030-r1/" in text
-    assert "2602a28a191e3b8671e5e9e4d4fda1fc98d428b70b2d4235bfea8684c269483e" in text
+    assert ".runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app" in text
+    assert "a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6" in text
+    assert "2602a28a191e3b8671e5e9e4d4fda1fc98d428b70b2d4235bfea8684c269483e" not in text
+    assert "empty-floor/sofa false" in text
     assert ".runtime/fullscreen-quality-fix-20261026-r2/" not in text
     assert "--verify-fullscreen" in text
     assert 'V11_UI_FULLSCREEN_SEQUENCE_OUTPUT="$sequence_dir/fullscreen-sequence.jsonl"' in text

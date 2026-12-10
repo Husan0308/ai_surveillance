@@ -85,7 +85,7 @@ def test_actual_ml_readiness_rejects_missing_preview(tmp_path, monkeypatch):
     monkeypatch.setenv("API_HOST", "127.0.0.1")
     monkeypatch.setenv("ML_HOST", "127.0.0.1")
     monkeypatch.setenv("API_PORT", "8100")
-    monkeypatch.setenv("ML_PORT", "8001")
+    monkeypatch.setenv("ML_PORT", "8101")
     import services.ml_service.app.main as ml
 
     adapter = StagedTelemetry(tmp_path)

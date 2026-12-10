@@ -67,3 +67,10 @@ def load_deployment() -> Deployment:
                       _url("ML_SERVICE_URL", f"http://127.0.0.1:{ml}"),
                       _url("FRONTEND_API_BASE_URL", f"http://127.0.0.1:{api}"),
                       access_token)
+
+
+def local_health_urls() -> tuple[str, str]:
+    """Return current API/ML health endpoints from the shared port contract."""
+    deployment = load_deployment()
+    return (f"http://127.0.0.1:{deployment.api_port}/health",
+            f"{deployment.ml_service_url}/health")

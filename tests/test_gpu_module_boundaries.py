@@ -68,18 +68,20 @@ def test_gpu_launcher_acquires_existing_source_ownership_before_docker():
     assert source.index("camera_ownership.__enter__()") < source.index("proc = subprocess.Popen(")
 
 
-def test_gpu_live_launcher_keeps_runtime_approval_checks():
+def test_gpu_live_launcher_keeps_physical_source_and_asset_preflights():
     source = (ROOT / "services/gpu/runtime/live_launcher.py").read_text()
     for needle in (
-        "args.authorize_physical_rtsp",
-        "args.nvr_readonly_authorized",
-        "args.network_egress_verified",
-        "args.expected_engine_sha256",
+        '"--authorize-physical-rtsp"',
+        '"--expected-engine-sha256"',
+        '"--network"',
         "checked_network(",
         "display_preflight()",
         "nvr_sessions_preflight(",
     ):
         assert needle in source
+    assert source.index("nvr_sessions_preflight(", source.index("def main(")) < source.index(
+        "subprocess.Popen(", source.index("def main(")
+    )
 
 
 def test_shared_credential_redaction_is_one_implementation():

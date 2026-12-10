@@ -34,6 +34,8 @@ ROOT = Path(__file__).resolve().parents[2]
 ROOT_TEXT = str(ROOT)
 if ROOT_TEXT not in sys.path:
     sys.path.insert(0, ROOT_TEXT)
+from services.shared.deployment import load_deployment
+
 RUNTIME = ROOT / ".runtime/deepstream-18m-fix7c"
 CANDIDATE_ROOT = ROOT / ".runtime/deepstream-fix6-upstream-20261031"
 CANDIDATE_SOURCE = CANDIDATE_ROOT / "sources/apps/sample_apps/deepstream-app"
@@ -419,8 +421,9 @@ def preflight(*, worker_mode: bool = False, deadline: float | None = None) -> di
         raise RuntimeError("existing_rtsp_sessions")
 
     # 3. Both services must answer live, structured HTTP health checks.
-    api = health(8100, _remaining_timeout(deadline, 3))
-    ml = health(8001, _remaining_timeout(deadline, 3))
+    deployment = load_deployment()
+    api = health(deployment.api_port, _remaining_timeout(deadline, 3))
+    ml = health(deployment.ml_port, _remaining_timeout(deadline, 3))
     if not api.healthy or not ml.healthy:
         raise RuntimeError("api_or_ml_health_unavailable")
     if api.body.get("ml_accessible") is not True:
@@ -1547,8 +1550,9 @@ def worker(runid: str, *, preflight_fn: Callable | None = None,
                 for event in timeline.poll():
                     put(report, event)
                 sample_mono_ns = time.monotonic_ns()
-                api = health_fn(8100)
-                ml = health_fn(8001)
+                deployment = load_deployment()
+                api = health_fn(deployment.api_port)
+                ml = health_fn(deployment.ml_port)
                 for event in timeline.poll():
                     put(report, event)
                 api_body = api.body if isinstance(api, HealthResult) else None

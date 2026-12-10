@@ -1,10 +1,16 @@
 """Read-only health snapshot for the existing local surveillance services."""
 import json
 import math
+from pathlib import Path
 import subprocess
 import sys
 import time
 from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from services.shared.deployment import local_health_urls
 
 
 def fetch(url):
@@ -70,8 +76,9 @@ def assess(api, ml, monitor_state, active_age, gpu_free):
 
 
 def main():
-    api = fetch("http://127.0.0.1:8100/health")
-    ml = fetch("http://127.0.0.1:8001/health")
+    api_url, ml_url = local_health_urls()
+    api = fetch(api_url)
+    ml = fetch(ml_url)
     state = command(["systemctl", "--user", "show", "ai-surveillance-monitor.service",
                      "--property=ActiveState", "--value"])
     entered = command(["systemctl", "--user", "show", "ai-surveillance-monitor.service",

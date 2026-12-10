@@ -85,9 +85,9 @@ def _v2_fullscreen_snapshot(source_generation=0, *, source_id=0,
     }
 
 
-@pytest.mark.parametrize("source_id,expected", enumerate(
+@pytest.mark.parametrize("source_id,expected", list(enumerate(
     ("CAM-01", "CAM-02", "CAM-03", "CAM-04", "CAM-05", "CAM-06")
-))
+)))
 def test_zero_based_source_id_maps_to_human_camera_label(source_id, expected):
     assert camera_label(source_id) == expected
 

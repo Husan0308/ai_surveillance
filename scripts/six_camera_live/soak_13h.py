@@ -26,11 +26,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+ROOT_TEXT = str(ROOT)
+if ROOT_TEXT not in sys.path:
+    sys.path.insert(0, ROOT_TEXT)
+from services.shared.deployment import local_health_urls
+
 RUNTIME = ROOT / '.runtime/six-camera-soak'
 MONITOR = ROOT / 'scripts/six_camera_live/monitor.sh'
-VIEWER = ROOT / '.runtime/deepstream-rtsp-pause-suppression-reporting-20261030-r1/sources/apps/sample_apps/deepstream-app/deepstream-app'
-MONITOR_HASH = 'fab0c7339ae627cd84cc6aa1b44e0b8919661767d04cfb72d5eafa2d551f0585'
-VIEWER_HASH = '2602a28a191e3b8671e5e9e4d4fda1fc98d428b70b2d4235bfea8684c269483e'
+VIEWER = ROOT / '.runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app'
+MONITOR_HASH = '57db7f418185c5f990e80d1b33564229d349af879b02728ef58bae1511f73309'
+VIEWER_HASH = 'a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6'
 PARITY_LAUNCHER = ROOT / '.runtime/deepstream-fix6-upstream-20261031/host/services/gpu/runtime/live_launcher.py'
 PARITY_VIEWER = ROOT / '.runtime/deepstream-fix7c-live-20261101/deepstream-app'
 PARITY_LAUNCHER_HASH = 'd2ddca7a892c93d69eab53740fdac5ae1334d880f939776a8d26a07dd85bc626'
@@ -296,10 +301,11 @@ def preflight(*, parity=False):
     ready, display, xauth = session_ready()
     if not ready:
         raise RuntimeError('authenticated X11 desktop session required')
-    if health('http://127.0.0.1:8100/health')[0] != 200:
-        raise RuntimeError('API is not healthy on port 8100')
-    if health('http://127.0.0.1:8001/health')[0] != 200:
-        raise RuntimeError('ML Service is not healthy on port 8001')
+    api_url, ml_url = local_health_urls()
+    if health(api_url)[0] != 200:
+        raise RuntimeError(f'API is not healthy at {api_url}')
+    if health(ml_url)[0] != 200:
+        raise RuntimeError(f'ML Service is not healthy at {ml_url}')
     return display, xauth
 
 
@@ -1381,8 +1387,9 @@ class BoundedOutputPump:
 
 
 def sample(data, elapsed):
-    a_status, a = health('http://127.0.0.1:8100/health')
-    m_status, m = health('http://127.0.0.1:8001/health')
+    api_url, ml_url = local_health_urls()
+    a_status, a = health(api_url)
+    m_status, m = health(ml_url)
     allowed = ('monitoring_status', 'analytics_status', 'six_camera_readiness', 'shared_pipeline_status')
     ml = {k: m.get(k) for k in allowed}
     ml.update(http=m_status)

@@ -20,6 +20,18 @@ sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 
 
+@pytest.fixture(autouse=True)
+def _local_deployment_ports(monkeypatch):
+    """Keep lifecycle tests independent of the caller's shell/.env ports."""
+    monkeypatch.setenv('API_HOST', '127.0.0.1')
+    monkeypatch.setenv('API_PORT', '8100')
+    monkeypatch.setenv('ML_HOST', '127.0.0.1')
+    monkeypatch.setenv('ML_PORT', '8101')
+    monkeypatch.setenv('ML_SERVICE_URL', 'http://127.0.0.1:8101')
+    monkeypatch.setenv('FRONTEND_API_BASE_URL', 'http://127.0.0.1:8100')
+    monkeypatch.delenv('SURVEILLANCE_API_TOKEN', raising=False)
+
+
 def _rows(path):
     rows = []
     for line in path.read_text().splitlines():
@@ -565,7 +577,7 @@ def test_worker_manual_stop_is_not_validation_pass(tmp_path, monkeypatch):
     monkeypatch.setattr(module, 'host_snapshot', lambda: {'cpu_percent': 1})
     def sampled_health(port):
         result = _good_health(port)
-        if port == 8001:
+        if port == 8101:
             deadline = time.monotonic() + 2
             while not ready_path.exists() and time.monotonic() < deadline:
                 time.sleep(0.005)
@@ -1158,7 +1170,7 @@ def test_worker_passes_isolated_fix6_command_and_project_root_to_fake_child(
         deadline = time.monotonic() + 2
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(.005)
-        if port == 8001:
+        if port == 8101:
             stop_event.set()
         return _good_health(port)
 
@@ -1213,7 +1225,7 @@ def test_health_records_use_native_monotonic_elapsed_seconds(tmp_path, monkeypat
         deadline = time.monotonic() + 1
         while not ready_path.exists() and time.monotonic() < deadline:
             time.sleep(.002)
-        if port == 8001:
+        if port == 8101:
             stop_event.set()
         return _good_health(port)
     result = module.worker(
