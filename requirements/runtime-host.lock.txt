@@ -1,6 +1,6 @@
-# Ubuntu 24.04 / Python 3.12 application dependency closure, validated in F1.
-# GI/GStreamer stay in Ubuntu. GPU packages are declared read-only platform
-# links (runtime_foundation.py); never resolve/install CUDA/TRT/NVIDIA here.
+# Ubuntu 24.04 / Python 3.12 application dependency closure.
+# GI/GStreamer stay in Ubuntu; GPU inference stays in the DeepStream container.
+# No Python packages are linked in from another project checkout.
 absl-py==2.5.0
 annotated-doc==0.0.5
 annotated-types==0.8.0

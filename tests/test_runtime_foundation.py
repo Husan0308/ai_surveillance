@@ -136,8 +136,7 @@ class ImportOwnershipTest(unittest.TestCase):
         self.stack = [patch.object(foundation.sys, "prefix", str(self.prefix)),
                       patch.object(foundation.sys, "base_prefix", "/usr"),
                       patch.object(foundation.site, "ENABLE_USER_SITE", False),
-                      patch.object(foundation, "pins", return_value={}),
-                      patch.object(foundation, "GPU_VERSIONS", {})]
+                      patch.object(foundation, "pins", return_value={})]
         for mock in self.stack:
             mock.start()
             self.addCleanup(mock.stop)
@@ -160,22 +159,29 @@ class ImportOwnershipTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "user-site"):
                 foundation.check(self.root)
 
-    def test_platform_metadata_drift_is_rejected(self):
-        target = self.root / "platform/METADATA"
-        target.parent.mkdir()
-        target.write_text("old")
-        (self.prefix / "platform-libs.json").write_text(json.dumps({"links": {},
-            "metadata": {str(target): foundation.sha(target)}}))
-        target.write_text("new")
-        with self.assertRaisesRegex(ValueError, "metadata drift"):
-            foundation.platform_check(self.prefix)
+    def test_project_runtime_rejects_cross_project_package_symlink(self):
+        local = self.prefix / "lib/python3.12/site-packages"
+        local.mkdir(parents=True)
+        target = self.root / "other-project" / "package"
+        target.mkdir(parents=True)
+        (local / "package").symlink_to(target, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "leaves project runtime"):
+            foundation.check_local_package_links(local)
 
-    def test_platform_link_drift_is_rejected(self):
-        link = self.prefix / "torch"
-        (self.prefix / "platform-libs.json").write_text(json.dumps({
-            "links": {str(link): str(self.root / "original")}, "metadata": {}}))
-        with self.assertRaisesRegex(ValueError, "link drift"):
-            foundation.platform_check(self.prefix)
+    def test_legacy_platform_bridge_is_removed_and_manifest_preserved(self):
+        prefix = self.root / ".runtime/full-stack-venv"
+        local = prefix / "lib/python3.12/site-packages"
+        local.mkdir(parents=True)
+        target = self.root / "old-project" / "torch"
+        target.mkdir(parents=True)
+        link = local / "torch"
+        link.symlink_to(target, target_is_directory=True)
+        record = prefix / "platform-libs.json"
+        record.write_text(json.dumps({"links": {str(link): str(target)}, "metadata": {}}))
+        foundation.retire_external_package_bridge(prefix)
+        self.assertFalse(link.is_symlink())
+        self.assertFalse(record.exists())
+        self.assertTrue((prefix / "platform-libs.retired.json").is_file())
 
     def test_setup_valid_runtime_is_idempotent_without_pip_or_venv(self):
         prefix = self.root / ".runtime/full-stack-venv"
@@ -183,7 +189,7 @@ class ImportOwnershipTest(unittest.TestCase):
         python.parent.mkdir(parents=True)
         python.write_text("fixture")
         with patch.object(foundation.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
-            self.assertEqual(foundation.setup(self.root, None), python)
+            self.assertEqual(foundation.setup(self.root), python)
             self.assertEqual(run.call_count, 1)
             self.assertIn("check", run.call_args.args[0])
 
@@ -217,7 +223,7 @@ class ImportOwnershipTest(unittest.TestCase):
         cfg.write_text(before)
         with patch.object(foundation.subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "not replaced"):
-                foundation.setup(self.root, None)
+                foundation.setup(self.root)
             run.assert_not_called()
         self.assertEqual(cfg.read_text(), before)
 
@@ -235,10 +241,8 @@ class ImportOwnershipTest(unittest.TestCase):
             return SimpleNamespace(returncode=0)
 
         with patch.object(foundation.subprocess, "run", side_effect=fake_run), \
-             patch.object(foundation, "bridge_gpu") as bridge, \
              patch.object(foundation.metadata, "distributions", return_value=[]):
-            self.assertEqual(foundation.setup(self.root, self.root / "gpu"), prefix / "bin/python")
-            bridge.assert_called_once()
+            self.assertEqual(foundation.setup(self.root), prefix / "bin/python")
         self.assertEqual(sum("venv" in cmd for cmd in commands), 1)
         self.assertIn("--system-site-packages", commands[0])
         self.assertFalse(any("pip" in cmd for cmd in commands))
@@ -248,13 +252,12 @@ class ImportOwnershipTest(unittest.TestCase):
         (prefix / "bin").mkdir(parents=True)
         (prefix / "bin/python").write_text("fixture")
         (prefix / "pyvenv.cfg").write_text("include-system-site-packages = true\nversion = 3.12.3\n")
-        (prefix / "platform-libs.json").write_text("{}")
         installed = SimpleNamespace(metadata={"Name": "kept"}, version="2")
         with patch.object(foundation.subprocess, "run", side_effect=[
                 SimpleNamespace(returncode=1), SimpleNamespace(returncode=0), SimpleNamespace(returncode=0)]) as run, \
              patch.object(foundation.metadata, "distributions", return_value=[installed]), \
              patch.object(foundation, "pins", return_value={"kept": "2", "added": "1"}):
-            foundation.setup(self.root, None)
+            foundation.setup(self.root)
             pip_command = run.call_args_list[1].args[0]
             self.assertEqual(pip_command[-1], "added==1")
             self.assertIn("--no-deps", pip_command)
