@@ -1,53 +1,59 @@
-# AI Surveillance — Six-Camera Person Detection
+# AI Surveillance — six-camera person detection and tracking
 
-The daily application uses one DeepStream 9.1 pipeline for six RTSP cameras,
-PeopleNet person detection, NVIDIA hardware decoding, and per-camera NvDCF
-tracking. The Qt application displays the same pipeline in a 3×2 Camera Wall
-with per-camera fullscreen views.
+A single DeepStream 9.1 pipeline processes six authorized RTSP camera streams. PeopleNet detects persons, NvDCF assigns camera-local track IDs, and the PySide6 Camera Wall presents the video, bounding boxes and IDs, with fullscreen views. No face recognition, cross-camera re-identification, mapping, calibration, recording or experimental detector is part of the daily application.
 
-## Daily operation
+## Start and stop
 
-Start the existing foreground launcher from the desktop session:
+Run from the project directory in the authorized Ubuntu desktop session. Prepare the host Python environment explicitly:
 
 ```bash
-bash scripts/six_camera_live/monitor.sh start
+bash scripts/setup_runtime.sh
+bash scripts/start.sh
+# In a separate terminal, as the same user:
+bash scripts/stop.sh
 ```
 
-Stop it from another terminal as the same user:
+The start and stop scripts delegate to the unchanged canonical launcher, `scripts/six_camera_live/monitor.sh`. The monitor owns one container and one camera wall; closing the wall or requesting stop performs bounded cleanup. Daily operation does not have a fixed test duration.
+
+## Runtime architecture
+
+```text
+6 RTSP cameras -> NVIDIA decode / nvstreammux
+              -> PeopleNet Person detection -> NvDCF tracking
+              -> native OSD + mosaic / telemetry IPC -> Qt Camera Wall
+```
+
+- `config/`: six-camera mapping and pinned DeepStream platform.
+- `services/gpu/runtime/`: native pipeline launch, configuration, source health, resource ownership and diagnostics.
+- `services/camera_v11/`: video, tracking and telemetry IPC contracts.
+- `services/frontend/`: Qt wall and fullscreen rendering.
+- `services/shared/`: configuration, credentials, host runtime and deployment contracts.
+- `services/api_service/` and `services/ml_service/`: existing health adapters. They are not separate detection pipelines and are not started by the daily launcher.
+- `scripts/`: setup, native build preparation, daily entry points, opt-in validation and diagnostics.
+- `requirements/`, `tests/`, `deploy/`: pinned host dependencies, regression tests and optional 24/7 deployment templates.
+
+## Required external runtime assets
+
+A fresh Git clone is **not yet a self-contained runnable installation**. The exact runtime inputs and supported platform are described in [daily operation](docs/six_camera_daily_operation.md) and [runtime foundation](docs/RUNTIME_FOUNDATION.md). In particular the existing launcher requires:
+
+- `.runtime/full-stack-venv/` (created by the setup script).
+- The exact SHA256-pinned native person-filter viewer under `.runtime/six-camera-person-filter-v1/`.
+- `.runtime/six-source-recorded-validation-20261024-r1/` (model, labels, compatible TensorRT engine).
+- `.runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt`.
+- Authorized site-specific camera credentials and access, a compatible NVIDIA GPU/driver, Docker, the pinned DeepStream image and a desktop X11 session.
+
+Obtain missing project-owned native source and model assets through an authorized private backup or a reproducible build/retrieval process. Never commit credentials, private camera material or hardware-specific generated runtime files to this public repository. Do not bypass manifest, checksum, camera ownership or resource safety guards.
+
+## Verification
+
+Run existing regression tests without opening cameras after preparing the host environment:
 
 ```bash
-bash scripts/six_camera_live/monitor.sh stop
+QT_QPA_PLATFORM=offscreen PYTHONNOUSERSITE=1 .runtime/full-stack-venv/bin/python -m pytest -q
 ```
 
-The fixed camera mapping is CAM-01→101, CAM-02→201, CAM-03→301,
-CAM-04→601, CAM-05→501, and CAM-06→401. Credentials are resolved from the
-existing protected local configuration and are not stored in this repository.
+Some validation tests require compatible local native artifacts or a supported system environment; report such cases explicitly. Live GPU and camera validation requires authorization and must not interfere with an existing monitoring session.
 
-Daily operation has no 13-hour timeout. The launcher owns one DeepStream
-container, checks source freshness and resource ownership, and performs bounded
-shutdown and exact-container cleanup. It does not record video or restart
-automatically. Follow [six-camera daily operation](docs/six_camera_daily_operation.md)
-for the runtime inputs and shutdown contract.
+This cleanup retains the runtime implementation and regression suite from source commit [`5587fd9b`](https://github.com/Husan0308/ai_surveillance/commit/5587fd9bfe1351b05598ea1760093f5c356237d3). Historical calibration records, ReID experiments and obsolete reports are excluded from this branch's active tree. They remain accessible in the source commit; this is not a public-history purge. No new production acceptance or successful fresh-clone/live-GPU test is claimed by this cleanup.
 
-## Detection and tracking
-
-The selected live configuration runs PeopleNet and filters output to the
-Person class, followed by NVIDIA NvDCF. Boxes and camera-local track IDs come
-from the native DeepStream path. Track IDs are not cross-camera identities.
-Mosaic IPC v4 does not prove exact source-frame-to-tile identity; Qt freshness
-and native per-source progress are separate evidence.
-
-## Supported application and validation
-
-`scripts/six_camera_live/monitor.sh` is the only supported daily application
-entry point. `scripts/six_camera_live/validate_18m.py` and
-`scripts/six_camera_live/soak_13h.sh` are isolated validation tools; they are
-not part of normal startup. They retain their independent duration, telemetry,
-resource, and cleanup contracts.
-
-Legacy YOLO, MV3DT, ReID, identity, mapping, calibration, and duplicate camera
-processing entry points have been decommissioned from the active source tree.
-Historical reports, private review data, protected configuration, model files,
-and `.runtime` evidence are preserved separately and are not supported launch
-paths. See [`docs/cleanup_audit_20261110.md`](docs/cleanup_audit_20261110.md)
-for the retained dependency boundary and rollback record.
+See [runtime boundaries](docs/MODULE_BOUNDARIES.md) for the retained execution path and opt-in validators.

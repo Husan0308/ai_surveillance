@@ -35,3 +35,12 @@ artifacts/
 
 # Local camera recordings and review videos
 *.mp4
+
+# Never re-stage private site settings or retired experiment evidence.
+.env.*
+!.env.example
+/config/cameras.local.yaml
+/calibration_recordings/
+/experiments/
+.pytest_cache/
+.coverage

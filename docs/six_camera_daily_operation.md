@@ -11,13 +11,13 @@ retained separately as the documented baseline/rollback artifact.
 Start:
 
 ```bash
-bash /home/apsidal/ai_surveillance-gate3j/scripts/six_camera_live/monitor.sh start
+bash scripts/start.sh
 ```
 
 Stop from another terminal as the same user:
 
 ```bash
-bash /home/apsidal/ai_surveillance-gate3j/scripts/six_camera_live/monitor.sh stop
+bash scripts/stop.sh
 ```
 
 Start runs in the foreground until stopped. Closing the Camera Wall or pressing
@@ -56,7 +56,6 @@ Xauthority when available. It does not change X11 permissions or start API, ML,
 AMC, STT or other services. The main window's API/ML status headers can therefore
 remain unavailable independently of native detection/tracking video.
 
-The final production acceptance record is in
-[deepstream91_production_acceptance_20261030.md](deepstream91_production_acceptance_20261030.md).
-Core camera operation is accepted from the bounded production smoke test. Visual
-evidence and overlay acceptance remain separately scoped as documented there.
+The historical production acceptance record for the previous viewer is in
+[deepstream91_production_acceptance_20261030.md](https://github.com/Husan0308/ai_surveillance/blob/5587fd9bfe1351b05598ea1760093f5c356237d3/docs/deepstream91_production_acceptance_20261030.md).
+It does not certify the current person-filter candidate or this cleanup. Fresh-clone and current live-GPU acceptance are not established.
