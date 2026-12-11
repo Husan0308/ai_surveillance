@@ -43,6 +43,24 @@ def grid(app, monkeypatch, tmp_path):
     monkeypatch.setenv("V11_UI_FULLSCREEN_REQUEST_PATH", str(tmp_path / "fullscreen-request"))
     wall = CameraWall(mosaic_backed_preview=True,
                       mosaic_preview_path=str(tmp_path / "unused-slot"))
+
+    class TelemetryReader:
+        def __init__(self):
+            self.states = {camera_id: "ONLINE" for camera_id in MOSAIC_CAMERA_IDS}
+
+        def read(self):
+            return {
+                "telemetry_status": "fresh",
+                "cameras": [
+                    {"camera_id": camera_id,
+                     "online": self.states[camera_id] == "ONLINE",
+                     "current_state": self.states[camera_id]}
+                    for camera_id in MOSAIC_CAMERA_IDS
+                ],
+            }
+
+    wall.mosaic_telemetry_reader = TelemetryReader()
+    wall.mosaic_telemetry_read_at = 0.0
     window.camera_wall = wall
     layout = QVBoxLayout(window)
     layout.addWidget(wall)
@@ -85,6 +103,33 @@ def grid(app, monkeypatch, tmp_path):
     wall.close_readers()
     window.close()
     app.processEvents()
+
+
+def test_individual_source_health_hides_only_affected_mosaic_tile(grid):
+    grid.publish(sequence=7)
+    assert all(tile.current_image is not None for tile in grid.wall.tiles.values())
+
+    grid.wall.mosaic_telemetry_reader.states["CAM-02"] = "RECONNECTING"
+    grid.wall.mosaic_telemetry_read_at = 0.0
+    grid.publish(sequence=8)
+    assert grid.wall.tiles["CAM-02"].current_image is None
+    assert grid.wall.tiles["CAM-02"].status.text() == "RECONNECTING"
+    assert "RECONNECTING" in grid.wall.tiles["CAM-02"].video.text()
+    assert grid.wall.tiles["CAM-01"].current_image is not None
+    assert grid.wall.tiles["CAM-03"].current_image is not None
+
+    # A fresh mosaic may still contain a cached tile from the NVR/tiler. It is
+    # refused until the source is healthy again, and the old crop is not shown.
+    grid.wall.tiles["CAM-02"].set_mosaic_frame(
+        QImage(640, 360, QImage.Format.Format_RGB32), 9, time.monotonic()
+    )
+    assert grid.wall.tiles["CAM-02"].current_image is None
+
+    grid.wall.mosaic_telemetry_reader.states["CAM-02"] = "ONLINE"
+    grid.wall.mosaic_telemetry_read_at = 0.0
+    grid.publish(sequence=10)
+    assert grid.wall.tiles["CAM-02"].current_image is not None
+    assert grid.wall.tiles["CAM-02"].status.text() == "MOSAIC VIEW"
 
 
 def _fullscreen_identity_was_painted(label, identity):

@@ -70,6 +70,49 @@ def test_partial_out_of_order_reset_and_stale_are_fail_closed(tmp_path, monkeypa
     assert adapter.close()
 
 
+def test_reconnecting_source_is_explicit_and_stale_snapshot_fails_offline(tmp_path):
+    adapter = StagedTelemetry(tmp_path)
+    now = time.monotonic_ns()
+    assert adapter.observe_pipeline("playing", timestamp_ns=now)
+    assert adapter.observe_detector(True, timestamp_ns=now)
+    assert adapter.observe_tracker(True, timestamp_ns=now)
+    for source in range(6):
+        for stage in ("decode", "mux", "pgie", "tracker", "preview"):
+            assert adapter.observe_stage(source, stage, count=1, timestamp_ns=now)
+    assert adapter.observe_source_lifecycle(1, "online", timestamp_ns=now + 1,
+                                            source_epoch=0)
+    assert observe_frame(adapter, 1, stamp=now + 2)
+    assert adapter.observe_source_lifecycle(1, "reconnecting", timestamp_ns=now + 3,
+                                            source_epoch=0)
+    assert adapter.publish_once(now_ns=now + 4, epoch_ms=1)
+    snapshot = MonitoringTelemetryReader(adapter.paths[0]).read(now_monotonic_ns=now + 4)
+    camera = snapshot["cameras"][1]
+    assert camera["online"] is False
+    assert camera["current_state"] == "RECONNECTING"
+    assert read_camera_snapshot("CAM-02", now_monotonic_ns=now + 4) is None
+
+    expired = MonitoringTelemetryReader(adapter.paths[0]).read(
+        now_monotonic_ns=now + 10_000_000_000)
+    assert expired["telemetry_status"] == "offline"
+    assert all(row["online"] is False and row["current_state"] == "OFFLINE"
+               for row in expired["cameras"])
+    assert adapter.close()
+
+
+def test_health_derived_reconnecting_state_does_not_inflate_native_reconnect_count(tmp_path):
+    adapter = StagedTelemetry(tmp_path)
+    now = time.monotonic_ns()
+    assert adapter.observe_source_lifecycle(0, "online", timestamp_ns=now,
+                                            source_epoch=0)
+    assert adapter.observe_source_lifecycle(0, "reconnecting", timestamp_ns=now + 1,
+                                            source_epoch=0, count_reconnect=False)
+    assert adapter.reconnects[0] == 0
+    assert adapter.observe_source_lifecycle(0, "online", timestamp_ns=now + 2,
+                                            source_epoch=1, count_reconnect=True)
+    assert adapter.reconnects[0] == 1
+    assert adapter.close()
+
+
 def test_source_generation_preserves_reconnect_count_if_state_event_is_coalesced(tmp_path):
     adapter = StagedTelemetry(tmp_path)
     assert adapter.observe_source_lifecycle(5, "online", timestamp_ns=10, source_epoch=0)

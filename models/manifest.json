@@ -8,10 +8,10 @@
   "validation_status": "native_assets_required_not_live_validated",
   "infer_config": "infer_config.txt",
   "engine_sha256": "3b75d51182b9f4679c328ac339e5d063dde681874f83e388792a933f34e9e3d2",
-  "viewer_sha256": "a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6",
-  "viewer_path": ".runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app",
+  "viewer_sha256": "f01412f14362a0b0608d420dd3957b937552820807e49c99bf08277454e08ba1",
+  "viewer_path": ".runtime/native-viewer/deepstream-app",
   "legacy_models_root": ".runtime/six-source-recorded-validation-20261024-r1",
   "legacy_infer_config": ".runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt",
   "notes": "Restore the exact authorized model, labels, engine, and inference config privately. Engine is platform-specific; do not bypass pinned checks.",
-  "monitor_sha256": "7bbd5324fcc110139626942a07086818c9a4254aacfc4d70876c25d81a2b72b0"
+  "monitor_sha256": "efb2e0cb23a86c407e41a2985db826ad66c5e018cf2ad12d824517f67213649d"
 }

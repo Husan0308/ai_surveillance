@@ -328,7 +328,8 @@ class StagedTelemetry:
         return self.observe_source_lifecycle(source_id, state, timestamp_ns=timestamp_ns)
 
     def observe_source_lifecycle(self, source_id: int, state: str, *, timestamp_ns: int,
-                                 source_epoch: int | None = None) -> bool:
+                                 source_epoch: int | None = None,
+                                 count_reconnect: bool = True) -> bool:
         index = self._source(source_id)
         if state not in {"online", "reconnecting", "offline"} or type(timestamp_ns) is not int or timestamp_ns <= 0:
             raise ValueError("invalid source lifecycle observation")
@@ -346,11 +347,12 @@ class StagedTelemetry:
             previous = self.source_states[index]
             if previous and timestamp_ns <= previous[1]:
                 return False
-            if (source_epoch is not None and previous_epoch is not None
-                    and source_epoch > previous_epoch):
-                self.reconnects[index] += source_epoch - previous_epoch
-            elif state == "reconnecting" and (previous is None or previous[0] != "reconnecting"):
-                self.reconnects[index] += 1
+            if count_reconnect:
+                if (source_epoch is not None and previous_epoch is not None
+                        and source_epoch > previous_epoch):
+                    self.reconnects[index] += source_epoch - previous_epoch
+                elif state == "reconnecting" and (previous is None or previous[0] != "reconnecting"):
+                    self.reconnects[index] += 1
             self.source_states[index] = (state, timestamp_ns)
             if state in {"reconnecting", "offline"}:
                 self.frames[index] = None
@@ -500,7 +502,10 @@ class StagedTelemetry:
             state = source_states[index]
             decode_fresh = bool(decode and 0 <= now_ns - decode[1] <= self.stale_ns)
             online = decode_fresh and not (state and state[0] in {"reconnecting", "offline"} and state[1] >= decode[1])
-            row.update(online=online, current_state="ONLINE" if online else "OFFLINE",
+            source_state = state[0] if state else None
+            current_state = ("ONLINE" if online else
+                             "RECONNECTING" if source_state == "reconnecting" else "OFFLINE")
+            row.update(online=online, current_state=current_state,
                        source_generation=source_epochs[index], reconnects=reconnects[index])
             d = stages[index]["decode"]
             m = stages[index]["mux"]

@@ -95,14 +95,24 @@ case "${1:-}" in
       unset V11_UI_FULLSCREEN_SEQUENCE_OUTPUT V11_UI_FULLSCREEN_CAPTURE_MODE
     fi
     export SIX_LIVE_SUPPRESS_SHUTDOWN_PAUSE=1
-    exec "$monitor_python" -m src.runtime.live_launcher \
-      --run --monitor --authorize-physical-rtsp --network bridge \
-      --infer-config "$infer_config" \
-      --models-root "$models_root" \
-      --expected-engine-sha256 "$engine_sha256" --expected-viewer-sha256 "$viewer_sha256" \
-      --mosaic-preview --mosaic-viewer-binary "$monitor_viewer" \
-      --publish-ml-telemetry \
+    launcher_args=(
+      --run --monitor --authorize-physical-rtsp --network bridge
+      --infer-config "$infer_config"
+      --models-root "$models_root"
+      --expected-engine-sha256 "$engine_sha256"
+      --expected-viewer-sha256 "$viewer_sha256"
+      --mosaic-preview --mosaic-viewer-binary "$monitor_viewer"
+      --publish-ml-telemetry
       "${fullscreen_args[@]}" "${duration_args[@]}"
+    )
+    if ((duration_seen)); then
+      # Bounded test runs remain a single launch with their original deadline.
+      exec "$monitor_python" -m src.runtime.live_launcher "${launcher_args[@]}"
+    fi
+    # Daily mode has one owner across bounded source-recovery restarts. The
+    # child keeps the existing source-local RTSP retries and all safety gates.
+    exec "$monitor_python" -m src.runtime.live_supervisor -- \
+      "$monitor_python" -m src.runtime.live_launcher "${launcher_args[@]}"
     ;;
   stop)
     exec "$monitor_python" -m src.runtime.live_launcher --stop-monitoring

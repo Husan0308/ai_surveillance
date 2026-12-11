@@ -26,6 +26,7 @@ from src.ipc.mosaic_preview_ipc_v1 import (
     wall_feature_enabled,
 )
 from src.ipc.ui_preview_ipc_v1 import PreviewFrameNotifyReceiver, PreviewFrameReader
+from src.ipc.monitoring_telemetry_ipc_v1 import MonitoringTelemetryReader
 
 
 _TIMING_HANDLES: dict[Path, TextIO] = {}
@@ -519,6 +520,7 @@ class CameraTile(QFrame):
         self.fullscreen_shortcut: QShortcut | None = None
         self.tracker_osd_baked_into_preview = self.mosaic_backed_preview
         self.mosaic_state = "offline" if self.mosaic_backed_preview else "disabled"
+        self.source_health_state = "UNKNOWN" if self.mosaic_backed_preview else "ONLINE"
         self.source_mode = "live"
         self.source_canvas_width, self.source_canvas_height = source_overlay_dimensions(camera_id)
 
@@ -1307,6 +1309,41 @@ class CameraTile(QFrame):
             return False
         return self.last_version > 0 and time.monotonic() - self.last_frame_mono <= 0.25
 
+    def set_source_health(self, state: str) -> None:
+        """Show a per-camera outage and discard the cached mosaic crop."""
+        if not self.mosaic_backed_preview:
+            return
+        if state not in {"ONLINE", "RECONNECTING", "OFFLINE"}:
+            raise ValueError("source health must be ONLINE, RECONNECTING, or OFFLINE")
+        if state == self.source_health_state:
+            return
+        self.source_health_state = state
+        if state == "ONLINE":
+            # Never restore a crop cached while the source was unhealthy. Wait
+            # for the next composite after current source telemetry is healthy.
+            self.current_image = None
+            self.current_payload = None
+            self.current_frame_pixmap = None
+            self.tracked_objects = []
+            self.detector_proposals = []
+            self.video.clear()
+            self.video.setText(f"{self.camera_id} · WAITING FOR LIVE FRAME")
+            self.status.setText("WAITING FOR FRAME")
+            self.video.update()
+            return
+        self.current_image = None
+        self.current_payload = None
+        self.current_frame_pixmap = None
+        self.tracked_objects = []
+        self.detector_proposals = []
+        self.current_pts_ns = None
+        self.displayed_pixmap_size = None
+        self.video.clear()
+        label = "RECONNECTING" if state == "RECONNECTING" else "OFFLINE"
+        self.video.setText(f"{self.camera_id} · {label}")
+        self.status.setText(label)
+        self.video.update()
+
     def set_mosaic_frame(self, image: QImage, sequence: int,
                          received_monotonic: float, *,
                          producer_published_monotonic_ns: int = 0,
@@ -1314,6 +1351,8 @@ class CameraTile(QFrame):
                          owned_image_ready_monotonic_ns: int = 0) -> None:
         if not self.mosaic_backed_preview:
             raise RuntimeError("mosaic frames can only be assigned in mosaic-backed mode")
+        if self.source_health_state in {"OFFLINE", "RECONNECTING"}:
+            return
         if image.isNull() or (image.width(), image.height()) != (640, 360):
             raise ValueError("Camera Wall mosaic card requires one 640x360 tile")
         self.last_version = int(sequence)
@@ -1575,6 +1614,12 @@ class CameraWall(QWidget):
         self.mosaic_preview_window = None
         self.mosaic_preview_path = mosaic_preview_path
         self.mosaic_mailbox: LatestFrameMailbox | None = None
+        self.mosaic_telemetry_reader = (MonitoringTelemetryReader()
+                                        if self.mosaic_backed_preview else None)
+        self.mosaic_telemetry_snapshot = None
+        self.mosaic_telemetry_read_at = 0.0
+        self.mosaic_telemetry_poll_sec = 0.25
+        self.mosaic_source_health = {camera_id: "OFFLINE" for camera_id in MOSAIC_CAMERA_IDS}
         self.mosaic_reader_thread = None
         self.mosaic_tile_adapter = None
         self.mosaic_frame_state = "offline" if self.mosaic_backed_preview else "disabled"
@@ -1668,9 +1713,38 @@ class CameraWall(QWidget):
             "cameras": per_camera,
         }
 
+    def _refresh_mosaic_source_health(self, now: float) -> None:
+        reader = self.mosaic_telemetry_reader
+        if reader is None:
+            return
+        if now - self.mosaic_telemetry_read_at >= self.mosaic_telemetry_poll_sec:
+            self.mosaic_telemetry_snapshot = reader.read()
+            self.mosaic_telemetry_read_at = now
+        snapshot = self.mosaic_telemetry_snapshot or {}
+        fresh = snapshot.get("telemetry_status") == "fresh"
+        rows = {row.get("camera_id"): row for row in snapshot.get("cameras", [])
+                if isinstance(row, dict)}
+        for camera_id in MOSAIC_CAMERA_IDS:
+            row = rows.get(camera_id, {})
+            state = row.get("current_state")
+            if not fresh:
+                state = "OFFLINE"
+            elif row.get("online") is True and state == "ONLINE":
+                state = "ONLINE"
+            elif state == "RECONNECTING":
+                state = "RECONNECTING"
+            else:
+                state = "OFFLINE"
+            self.mosaic_source_health[camera_id] = state
+            tile = self.tiles.get(camera_id)
+            if tile is not None:
+                tile.set_source_health(state)
+
     def _refresh_mosaic_frame(self) -> dict:
-        """Consume one latest mosaic frame and fan out six owned crops on Qt."""
+        """Consume one latest mosaic frame and fan out only healthy source crops."""
         tick_start = time.monotonic_ns()
+        now = time.monotonic()
+        self._refresh_mosaic_source_health(now)
         mailbox = self.mosaic_mailbox
         adapter = self.mosaic_tile_adapter
         if mailbox is None or adapter is None:
@@ -1680,7 +1754,6 @@ class CameraWall(QWidget):
                     "mosaic_state": "offline", "cameras": {}}
 
         from src.ui.mosaic_preview import mosaic_frame_state
-        now = time.monotonic()
         frame, sequence, replacements = mailbox.snapshot()
         state = mosaic_frame_state(frame, now, MOSAIC_STALE_AFTER_SEC)
         self.mosaic_mailbox_replacements = replacements
@@ -1705,7 +1778,8 @@ class CameraWall(QWidget):
             for camera_id in MOSAIC_CAMERA_IDS:
                 tile = self.tiles.get(camera_id)
                 crop = crops.get(camera_id)
-                if tile is not None and crop is not None:
+                if (tile is not None and crop is not None
+                        and self.mosaic_source_health.get(camera_id) == "ONLINE"):
                     tile.set_mosaic_frame(
                         crop, sequence, frame.received_monotonic,
                         producer_published_monotonic_ns=frame.producer_published_monotonic_ns,
@@ -1731,7 +1805,7 @@ class CameraWall(QWidget):
                 "image_dimensions": [tile.current_image.width(), tile.current_image.height()]
                     if tile.current_image is not None else None,
                 "target_dimensions": [tile.video.width(), tile.video.height()],
-                "source_health": "unknown (mosaic freshness is not source health)",
+                "source_health": self.mosaic_source_health.get(camera_id, "OFFLINE"),
             }
         return {
             "duration_ns": time.monotonic_ns() - tick_start,

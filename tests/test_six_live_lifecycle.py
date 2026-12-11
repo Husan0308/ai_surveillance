@@ -16,6 +16,13 @@ from src.detection.live_config import CAMERAS, CHANNELS, Camera
 ASK_OPERATOR = live._ask_operator
 
 
+@pytest.fixture(autouse=True)
+def isolate_supervisor_stop_hook(monkeypatch):
+    """Lifecycle tests must never signal a real daily monitor from the host."""
+    from src.runtime import live_supervisor
+    monkeypatch.setattr(live_supervisor, "request_stop_if_active", lambda: None)
+
+
 @pytest.fixture
 def runner(tmp_path, monkeypatch):
     class Clock:
@@ -388,10 +395,22 @@ def test_expired_cleanup_budget_never_starts_another_docker_command(monkeypatch)
 
 @pytest.fixture
 def daily(runner, monkeypatch):
+    from src.runtime.live_health import CAMERA_IDS
+
     runner.args.remove("--duration")
     runner.args.remove("60")
     runner.args.append("--monitor")
     runner.ready = lambda: True
+    healthy_progress = {camera: {
+        "decode_fps": 20.0, "tracker_fps": 20.0,
+        "received_age_seconds": 0.0, "stage_age_seconds": 0.0,
+        "consecutive_good": 2, "source_generation": 0,
+    } for camera in CAMERA_IDS}
+    monkeypatch.setattr(live, "SourceFpsMonitor", lambda **kwargs: SimpleNamespace(
+        min_fps=5.0, max_age_sec=15.0, min_consecutive=2,
+        snapshot=lambda: {"ready": runner.ready(),
+                         "camera_progress": (healthy_progress if runner.ready() else {}),
+                         "camera_lifecycle": {}}))
     monkeypatch.setattr(live, "display_preflight", lambda: (":0", runner.root / "private-auth"))
 
     class GUI:
@@ -663,8 +682,8 @@ def test_daily_closing_camera_wall_stops_same_pipeline(daily, monkeypatch):
 def test_daily_source_startup_remains_bounded(daily, monkeypatch):
     daily.ready = lambda: False
     monkeypatch.setattr(live.time, "sleep", daily.clock.advance)
-    assert live.main(daily.args) == 2
-    assert 120 <= daily.clock.now < 121
+    assert live.main(daily.args) == live.RECOVERY_RESTART_EXIT_CODE
+    assert 60 <= daily.clock.now < 61
     assert len(daily.launched) == 1
     assert_daily_released(daily)
 
@@ -1144,7 +1163,8 @@ def test_monitor_script_pins_the_local_person_filter_viewer_and_fullscreen_optio
     script = (Path(__file__).resolve().parents[1] / "scripts/six_camera_live/monitor.sh")
     text = script.read_text(encoding="utf-8")
     release = json.loads((script.parents[2] / "models/manifest.json").read_text())
-    assert release["viewer_path"].startswith(".runtime/six-camera-person-filter-v1/")
+    assert release["viewer_path"].startswith(".runtime/")
+    assert len(release["viewer_sha256"]) == 64
     assert "src.runtime.release_manifest --shell-values" in text
     assert '--expected-viewer-sha256 "$viewer_sha256"' in text
     assert "2602a28a191e3b8671e5e9e4d4fda1fc98d428b70b2d4235bfea8684c269483e" not in text

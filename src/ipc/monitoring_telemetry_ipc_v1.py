@@ -235,7 +235,8 @@ class MonitoringTelemetryReader:
         result["runtime"] = runtime
         if status != "fresh":
             result["reason"] = "telemetry_stale" if status == "stale" else "telemetry_expired"
-            result["cameras"] = [dict(row, online=False) for row in result["cameras"]]
+            result["cameras"] = [dict(row, online=False, current_state="OFFLINE")
+                                  for row in result["cameras"]]
         return result
 
 

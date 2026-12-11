@@ -16,14 +16,14 @@ def six_progress(source_id, at_ns, count, *, tracker_count=None):
     camera_id = CAMERA_IDS[source_id]
     tracker_count = count if tracker_count is None else tracker_count
     stages = [
-        {"count": count, "last_ns": at_ns - 10_000_000},  # decoded source
-        {"count": count, "last_ns": at_ns - 10_000_000},  # streammux
-        {"count": count, "last_ns": at_ns - 10_000_000},  # PGIE
-        {"count": tracker_count, "last_ns": at_ns - 10_000_000},  # NvDCF
+        {"count": value, "last_ns": at_ns - 10_000_000, "pts": at_ns,
+         "frame": value, "pts_regressions": 0, "max_gap_ns": 50_000_000}
+        for value in (count, count, count, tracker_count, tracker_count)
     ]
     return "SIX_PROGRESS " + json.dumps({
         "source_id": source_id, "camera_id": camera_id,
-        "monotonic_ns": at_ns, "fatal_metadata": False, "stages": stages,
+        "monotonic_ns": at_ns, "source_generation": 0,
+        "fatal_metadata": False, "stages": stages,
     })
 
 
@@ -115,7 +115,7 @@ def test_counter_reset_and_reconnecting_state_do_not_fabricate_progress():
     # reset frame counter count as progress.
     assert not mon.ingest(
         'SIX_SOURCE_STATE {"source_id":0,"camera_id":"CAM-01",'
-        '"state":"reconnecting","source_generation":1,"monotonic_ns":3500000000}',
+        '"state":"reconnecting","source_generation":0,"monotonic_ns":3500000000}',
         now=3.5,
     )
     feed_native_round(mon, 4, [5, 80, 80, 80, 80, 80])
@@ -128,6 +128,12 @@ def test_counter_reset_and_reconnecting_state_do_not_fabricate_progress():
     feed_native_round(mon, 5, [25, 100, 100, 100, 100, 100])
     assert not mon.snapshot(now=5.0)["ready"]
     feed_native_round(mon, 6, [45, 120, 120, 120, 120, 120])
+    assert not mon.snapshot(now=6.0)["ready"]
+    assert not mon.ingest(
+        'SIX_SOURCE_STATE {"source_id":0,"camera_id":"CAM-01",'
+        '"state":"online","source_generation":0,"monotonic_ns":6000000000}',
+        now=6.0,
+    )
     assert mon.snapshot(now=6.0)["ready"]
 
 
@@ -425,8 +431,15 @@ def test_opt_in_source_stall_diagnostic_is_bounded_and_redacts_event_text(monkey
 
     def progress_line(source_id, at_ns, count):
         stages = [
-            {"count": count, "last_ns": at_ns - 1, "pts": count * 50_000_000}
-            for _ in range(4)
+            {
+                "count": count,
+                "last_ns": at_ns - 1,
+                "pts": count * 50_000_000,
+                "frame": count,
+                "pts_regressions": 0,
+                "max_gap_ns": 0,
+            }
+            for _ in range(5)
         ]
         return "SIX_PROGRESS " + json.dumps({
             "source_id": source_id,
@@ -456,7 +469,7 @@ def test_opt_in_source_stall_diagnostic_is_bounded_and_redacts_event_text(monkey
     assert snapshot["progress_samples_observed"] == 3
     assert snapshot["progress_samples_dropped"] == 1
     assert len(snapshot["progress_samples"]) == 2
-    assert snapshot["progress_samples"][-1]["decode_count"] == 60
+    assert snapshot["progress_samples"][-1]["stages"]["decode"]["count"] == 60
     assert snapshot["progress_samples"][-1]["source_id"] == 0
     assert snapshot["events_observed"] == 3
     assert snapshot["events_dropped"] == 1
@@ -619,3 +632,68 @@ def test_native_freshness_uses_oldest_required_stage():
         "SIX_PROGRESS " + json.dumps(sample),
         now=2.0,
     )
+
+def test_blocked_console_cannot_block_native_health_ingestion():
+    from threading import Event
+    from types import SimpleNamespace
+    from src.runtime import live_launcher
+
+    entered = Event()
+    release = Event()
+
+    def blocked_sink(_line):
+        entered.set()
+        release.wait(timeout=3)
+
+    console = live_launcher._ChildConsoleRelay(capacity=1, sink=blocked_sink)
+    try:
+        console.write("console occupied\n")
+        assert entered.wait(timeout=1)
+        monitor = SourceFpsMonitor()
+        progress = [
+            six_progress(source, (10 + second) * 1_000_000_000, 20 * (1 + second)) + "\n"
+            for second in range(3)
+            for source in range(6)
+        ]
+        proc = SimpleNamespace(stdout=progress)
+        live_launcher._pump_lines(
+            proc, live_launcher.CredentialRedactor(), monitor,
+            live_launcher.ChildOutputDiagnostics(), console=console.write,
+        )
+        assert monitor.snapshot()["ready"] is True
+        assert console.dropped > 0
+    finally:
+        release.set()
+        console.finish(1)
+
+
+def test_native_reconnecting_state_closes_readiness_even_if_old_fps_counters_are_good():
+    mon = SourceFpsMonitor(min_fps=5.0, max_age_sec=15.0, min_consecutive=2)
+    feed_native_round(mon, 1, [20] * 6)
+    feed_native_round(mon, 2, [40] * 6)
+    feed_native_round(mon, 3, [60] * 6)
+    assert mon.snapshot(now=3.0)["ready"]
+    event = {"source_id": 2, "camera_id": "CAM-03", "state": "reconnecting",
+             "source_generation": 0, "monotonic_ns": 3_500_000_000}
+    assert not mon.ingest("SIX_SOURCE_STATE " + json.dumps(event), now=3.5)
+    snapshot = mon.snapshot(now=3.5)
+    assert snapshot["fresh"]
+    assert not snapshot["lifecycle_ok"]
+    assert not snapshot["ready"]
+
+
+def test_outage_network_evidence_keeps_receive_and_transmit_counters_separate():
+    from src.runtime.live_launcher import ChildOutputDiagnostics
+
+    snapshot = ChildOutputDiagnostics._parse_network_totals(
+        "Inter-| Receive | Transmit\n"
+        " face |bytes packets errs drop fifo frame compressed multicast|"
+        "bytes packets errs drop fifo colls carrier compressed\n"
+        "  eth0: 100 10 1 2 0 0 0 0 500 50 3 4 0 0 0 0\n"
+        "    lo: 20 2 0 0 0 0 0 0 30 3 0 0 0 0 0 0\n"
+    )
+
+    assert snapshot == {
+        "rx_bytes": 120, "rx_packets": 12, "rx_errors": 1, "rx_dropped": 2,
+        "tx_bytes": 530, "tx_packets": 53, "tx_errors": 3, "tx_dropped": 4,
+    }

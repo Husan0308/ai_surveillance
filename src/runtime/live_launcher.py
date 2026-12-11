@@ -16,6 +16,7 @@ import json
 import math
 import os
 from pathlib import Path
+from queue import Empty, Full, Queue
 import re
 import select
 import shlex
@@ -26,13 +27,16 @@ import sys
 import tarfile
 import tempfile
 import threading
+from threading import Thread as ConsoleThread
 import time
 import uuid
 
 from src.detection.live_config import (
     CAMERAS, CHANNELS, Camera, build_app_config, camera_uri, validate_model_files,
 )
-from src.runtime.live_health import SourceFpsMonitor
+from src.runtime.live_health import (
+    SourceFpsMonitor, SourceRecoveryStateMachine, configured_recovery_grace_seconds,
+)
 from src.camera.camera_config import load_settings
 from src.camera.source_ownership import SourceOwnership
 from src.runtime.runtime_python import runtime_python
@@ -64,6 +68,11 @@ BOUNDED_WATCHDOG_OBSERVE_SECONDS = 3.0
 DAILY_CLEANUP_DEADLINE_SECONDS = 20.0
 DAILY_FORCE_AFTER_SECONDS = 18.0
 FULLSCREEN_VERIFIER_PREFLIGHT_TIMEOUT_SECONDS = 20.0
+RECOVERY_RESTART_EXIT_CODE = 75
+
+
+class RecoveryRequired(RuntimeError):
+    """The native pipeline exhausted source recovery; safe full restart is needed."""
 
 
 def _process_start_ticks(pid: int) -> str | None:
@@ -242,7 +251,12 @@ def _recheck_monitor_cleanup(owner: dict, *, deadline: float | None = None) -> b
 
 
 def stop_monitoring() -> int:
-    """Signal only the verified owner of the existing camera/viewer lock."""
+    """Cancel the verified recovery owner or stop the direct daily owner."""
+    from src.runtime.live_supervisor import request_stop_if_active
+
+    supervisor_result = request_stop_if_active()
+    if supervisor_result is not None:
+        return supervisor_result
     stop_wait_started = time.monotonic()
     path = ROOT / ".runtime/six-live-preview.lock"
     try:
@@ -488,10 +502,34 @@ class ChildOutputDiagnostics:
         self._source_events_total = 0
         self._source_events_dropped = 0
         self._source_guard_failure: dict | None = None
+        self._source_recovery_snapshot: dict | None = None
+        self._source_recovery_transitions = deque(maxlen=256)
+        self._native_reconnect_exhausted = False
+        self._host_resource_samples = deque(maxlen=128)
+        self._last_host_resource_sample_ns = 0
 
     @staticmethod
     def _valid_source_id(value: object) -> bool:
         return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 6
+
+    @staticmethod
+    def _parse_network_totals(text: str) -> dict[str, int]:
+        """Sum Linux /proc/net/dev RX and TX counters without mixing directions."""
+        totals = {
+            "rx_bytes": 0, "rx_packets": 0, "rx_errors": 0, "rx_dropped": 0,
+            "tx_bytes": 0, "tx_packets": 0, "tx_errors": 0, "tx_dropped": 0,
+        }
+        for line in text.splitlines()[2:]:
+            _, separator, raw = line.partition(":")
+            fields = [int(value) for value in raw.split()] if separator else []
+            if len(fields) < 16:
+                continue
+            for name, index in (("rx_bytes", 0), ("rx_packets", 1),
+                                ("rx_errors", 2), ("rx_dropped", 3),
+                                ("tx_bytes", 8), ("tx_packets", 9),
+                                ("tx_errors", 10), ("tx_dropped", 11)):
+                totals[name] += fields[index]
+        return totals
 
     def _append_source_event(self, event: dict) -> None:
         if self._source_event_capacity == 0:
@@ -516,31 +554,31 @@ class ChildOutputDiagnostics:
             expected_camera = (f"CAM-{source_id + 1:02d}"
                                if self._valid_source_id(source_id) else None)
             stages = sample.get("stages")
+            stage_names = ("decode", "mux", "pgie", "tracker", "preview")
             if (expected_camera is None or sample.get("camera_id") != expected_camera
-                    or not isinstance(stages, list) or len(stages) < 4
-                    or not all(isinstance(stages[index], dict) for index in (0, 3))):
+                    or not isinstance(stages, list) or len(stages) < len(stage_names)
+                    or not all(isinstance(stages[index], dict)
+                               for index in range(len(stage_names)))):
                 return
-            decode, tracker = stages[0], stages[3]
-            fields = (
-                sample.get("monotonic_ns"), sample.get("source_generation"),
-                decode.get("count"), decode.get("last_ns"), decode.get("pts"),
-                tracker.get("count"), tracker.get("last_ns"), tracker.get("pts"),
-            )
+            fields = (sample.get("monotonic_ns"), sample.get("source_generation"))
             if not all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
                        for value in fields):
                 return
+            safe_stages = {}
+            for name, stage in zip(stage_names, stages):
+                values = {key: stage.get(key) for key in
+                          ("count", "last_ns", "pts", "frame", "pts_regressions", "max_gap_ns")}
+                if not all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                           for value in values.values()):
+                    return
+                safe_stages[name] = values
             row = {
                 "host_receipt_monotonic_ns": host_ns,
                 "native_monotonic_ns": fields[0],
                 "source_id": source_id,
                 "camera_id": expected_camera,
                 "source_generation": fields[1],
-                "decode_count": fields[2],
-                "decode_last_ns": fields[3],
-                "decode_pts": fields[4],
-                "tracker_count": fields[5],
-                "tracker_last_ns": fields[6],
-                "tracker_pts": fields[7],
+                "stages": safe_stages,
             }
             with self._lock:
                 self._source_progress_total += 1
@@ -631,6 +669,72 @@ class ChildOutputDiagnostics:
                     "host_receipt_monotonic_ns": host_ns,
                 })
 
+    def _host_resource_sample(self) -> dict:
+        sample = {"monotonic_ns": time.monotonic_ns()}
+        try:
+            sample["load_average"] = [float(x) for x in Path("/proc/loadavg").read_text().split()[:3]]
+        except (OSError, ValueError):
+            sample["load_average"] = None
+        try:
+            mem = {}
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                key, _, value = line.partition(":")
+                if key in {"MemTotal", "MemAvailable", "SwapTotal", "SwapFree"}:
+                    mem[key] = int(value.strip().split()[0])
+            sample["memory_kib"] = mem
+        except (OSError, ValueError, IndexError):
+            sample["memory_kib"] = None
+        try:
+            sample["network_totals"] = self._parse_network_totals(
+                Path("/proc/net/dev").read_text())
+        except (OSError, ValueError):
+            sample["network_totals"] = None
+        try:
+            result = subprocess.run(
+                ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=2, check=True,
+                env=child_environment_without_camera_secrets(),
+            )
+            sample["gpu_query"] = result.stdout.strip()[:256]
+        except (OSError, subprocess.SubprocessError) as exc:
+            sample["gpu_query_error"] = type(exc).__name__
+        return sample
+
+    def _sample_host_resources_if_due(self) -> None:
+        now_ns = time.monotonic_ns()
+        with self._lock:
+            if now_ns - self._last_host_resource_sample_ns < 15_000_000_000:
+                return
+            self._last_host_resource_sample_ns = now_ns
+        sample = self._host_resource_sample()
+        with self._lock:
+            self._host_resource_samples.append(sample)
+
+    def record_source_recovery(self, snapshot: dict) -> None:
+        """Keep a bounded, credential-free recovery trace for future outages."""
+        transitions = snapshot.get("transitions", [])
+        if any(row.get("to") in {"DEGRADED", "RECONNECTING"}
+               for row in transitions if isinstance(row, dict)):
+            self._sample_host_resources_if_due()
+        safe = {
+            "monotonic_ns": time.monotonic_ns(),
+            "all_sources_unhealthy": bool(snapshot.get("all_sources_unhealthy")),
+            "all_source_outage_seconds": snapshot.get("all_source_outage_seconds"),
+            "grace_seconds": snapshot.get("grace_seconds"),
+            "restart_required": bool(snapshot.get("restart_required")),
+            "restart_reason": snapshot.get("restart_reason"),
+            "states": snapshot.get("states", {}),
+        }
+        with self._lock:
+            self._source_recovery_snapshot = safe
+            for transition in transitions:
+                self._source_recovery_transitions.append(transition)
+
+    def native_reconnect_exhausted(self) -> bool:
+        with self._lock:
+            return self._native_reconnect_exhausted
+
     def record_source_guard_failure(self, snapshot: dict) -> None:
         """Capture the unchanged guard decision and numeric source state."""
         if not self._source_stall_diagnostics_enabled:
@@ -663,6 +767,9 @@ class ChildOutputDiagnostics:
         pixel_line_too_long = (is_pixel_event and
                                len(raw_line) > self._pixel_provenance_line_limit)
         line = raw_line[:self._max_line_chars]
+        if "reconnection attempts exceeded for all sources" in line.lower():
+            with self._lock:
+                self._native_reconnect_exhausted = True
         if is_pixel_event:
             with self._lock:
                 self._pixel_provenance_total += 1
@@ -731,6 +838,12 @@ class ChildOutputDiagnostics:
                 "mosaic_pixel_provenance_events_observed": self._pixel_provenance_total,
                 "mosaic_pixel_provenance_events_dropped": self._pixel_provenance_dropped,
                 "mosaic_pixel_provenance_summary": self._pixel_provenance_summary,
+                "source_recovery": {
+                    "latest": self._source_recovery_snapshot,
+                    "transitions": list(self._source_recovery_transitions),
+                    "host_resource_samples": list(self._host_resource_samples),
+                    "native_reconnect_attempts_exhausted": self._native_reconnect_exhausted,
+                },
                 "source_stall_diagnostics": {
                     "enabled": self._source_stall_diagnostics_enabled,
                     "progress_samples": list(self._source_progress_samples),
@@ -1389,11 +1502,63 @@ def _deadline_remove(name: str, deadline: float) -> None:
         pass
 
 
+class _ChildConsoleRelay:
+    """Keep slow terminal output away from the native heartbeat reader."""
+
+    def __init__(self, *, capacity: int = 1024, sink=None) -> None:
+        self._lines: Queue[str] = Queue(maxsize=capacity)
+        self._finished = threading.Event()
+        self._sink = self._write_stdout if sink is None else sink
+        self.dropped = 0
+        self._worker = ConsoleThread(target=self._run, daemon=True)
+        self._worker.start()
+
+    @staticmethod
+    def _write_stdout(line: str) -> None:
+        fd = sys.stdout.fileno()
+        data = memoryview(line.encode(sys.stdout.encoding or "utf-8", errors="replace"))
+        while data:
+            size = os.write(fd, data)
+            if not size:
+                raise OSError("console write made no progress")
+            data = data[size:]
+
+    def write(self, line: str) -> None:
+        try:
+            self._lines.put_nowait(line)
+        except Full:
+            self.dropped += 1
+
+    def _run(self) -> None:
+        while True:
+            try:
+                line = self._lines.get(timeout=0.05)
+            except Empty:
+                if self._finished.is_set():
+                    return
+                continue
+            try:
+                self._sink(line)
+            except (OSError, ValueError):
+                self.dropped += 1
+
+    def finish(self, timeout: float) -> None:
+        self._finished.set()
+        self._worker.join(timeout=timeout)
+
+
 def _pump_lines(proc: subprocess.Popen, redactor: CredentialRedactor,
                 monitor: SourceFpsMonitor,
                 diagnostics: ChildOutputDiagnostics,
                 telemetry_receiver: NativeTelemetryReceiver | None = None,
-                latency_collector: LatencyRunCollector | None = None) -> None:
+                latency_collector: LatencyRunCollector | None = None,
+                console=None) -> None:
+    def emit(line: str) -> None:
+        if console is None:
+            print(line, end="", flush=True)
+        else:
+            console(line)
+
     if proc.stdout:
         for line in proc.stdout:
             safe = redactor.sanitize_child_output(line)
@@ -1419,8 +1584,8 @@ def _pump_lines(proc: subprocess.Popen, redactor: CredentialRedactor,
                 if snap["camera_fps"]:
                     status = " ".join(f"{cam}={fps:.1f}fps"
                                       for cam, fps in snap["camera_fps"].items())
-                    print(f"LIVE SOURCE FPS: {status}", flush=True)
-            print(safe, end="" if safe.endswith("\n") else "\n", flush=True)
+                    emit(f"LIVE SOURCE FPS: {status}\n")
+            emit(safe if safe.endswith("\n") else safe + "\n")
 
 
 def _pump_camera_wall_lines(proc: subprocess.Popen, redactor: CredentialRedactor,
@@ -1603,7 +1768,10 @@ def main(argv: list[str] | None = None) -> int:
     mosaic_slot = None
     fullscreen_slot = None
     diagnostics = ChildOutputDiagnostics(
-        source_stall_diagnostics=args.source_stall_diagnostics)
+        source_stall_diagnostics=(args.source_stall_diagnostics or args.monitor),
+        max_source_progress_samples=(7200 if args.monitor else 720),
+        max_source_events=(1024 if args.monitor else 128),
+    )
     latency_collector = LatencyRunCollector() if args.measure_latency else None
     latency_output_dir: Path | None = None
     latency_qt_log_path: Path | None = None
@@ -1626,6 +1794,9 @@ def main(argv: list[str] | None = None) -> int:
     shutdown_capture_result = {}
     camera_wall = None
     camera_wall_pump = None
+    console_relay = None
+    recovery = None
+    recovery_telemetry_state: dict[str, str] = {}
     camera_wall_diagnostics = CameraWallOutputDiagnostics()
     telemetry_ipc = None
     telemetry_receiver = None
@@ -1841,9 +2012,19 @@ def main(argv: list[str] | None = None) -> int:
             start_new_session=args.monitor,
         )
         monitor = SourceFpsMonitor(min_fps=5.0, max_age_sec=15.0, min_consecutive=2)
+        if args.monitor:
+            recovery = SourceRecoveryStateMachine(
+                min_fps=monitor.min_fps,
+                grace_seconds=configured_recovery_grace_seconds(),
+                required_good_samples=monitor.min_consecutive,
+                stale_after_seconds=monitor.max_age_sec,
+            )
+        if args.monitor and not bounded_run:
+            console_relay = _ChildConsoleRelay()
         pump = threading.Thread(target=_pump_lines,
                                 args=(proc, redactor, monitor, diagnostics,
-                                      telemetry_receiver, latency_collector), daemon=True)
+                                      telemetry_receiver, latency_collector,
+                                      console_relay.write if console_relay else None), daemon=True)
         pump.start()
         assert proc.stdin is not None
         # stdin is the only credential delivery channel. No URI in Docker argv.
@@ -1863,13 +2044,61 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             exit_code = proc.poll()
             if exit_code is not None:
+                if pump is not None and pump.is_alive():
+                    pump.join(timeout=0.25)
+                if args.monitor and diagnostics.native_reconnect_exhausted():
+                    raise RecoveryRequired(
+                        "DeepStream native RTSP reconnect attempts were exhausted; "
+                        f"docker_run_exit_code={exit_code}"
+                    )
                 raise RuntimeError(
                     "live viewer exited before bounded observation ended; "
                     f"docker_run_exit_code={exit_code}"
                 )
             monitor_snapshot = monitor.snapshot()
+            recovery_snapshot = recovery.update(monitor_snapshot) if recovery else None
+            if recovery_snapshot is not None:
+                diagnostics.record_source_recovery(recovery_snapshot)
+                for transition in recovery_snapshot["transitions"]:
+                    print("SIX_RECOVERY_STATE " + json.dumps(transition, sort_keys=True),
+                          flush=True)
+                    if telemetry_ipc is not None:
+                        camera_id = transition["camera_id"]
+                        source_id = int(camera_id[-2:]) - 1
+                        state = transition["to"]
+                        ipc_state = ("online" if state in {"ONLINE", "RECOVERED"}
+                                     else "reconnecting")
+                        if recovery_telemetry_state.get(camera_id) != ipc_state:
+                            row = recovery_snapshot["states"].get(camera_id, {})
+                            generation = row.get("source_generation")
+                            try:
+                                applied = telemetry_ipc.observe_source_lifecycle(
+                                    source_id, ipc_state,
+                                    timestamp_ns=time.monotonic_ns(),
+                                    # This is a health-derived display state. Only
+                                    # native source-generation/lifecycle events
+                                    # count as an actual RTSP reconnect.
+                                    count_reconnect=False,
+                                )
+                            except (ValueError, OSError):
+                                applied = False
+                            # The IPC publisher deliberately uses a nonblocking
+                            # lock. Retry on the next health tick if another
+                            # writer held it; never lose an OFFLINE transition.
+                            if applied:
+                                recovery_telemetry_state[camera_id] = ipc_state
+                if recovery_snapshot["restart_required"]:
+                    diagnostics.record_source_guard_failure(monitor_snapshot)
+                    expired = recovery_snapshot.get("recovery_expired_sources", [])
+                    raise RecoveryRequired(
+                        "source(s) remained below the unchanged 5 FPS health gate "
+                        f"for {recovery_snapshot['grace_seconds']:.1f}s; "
+                        f"sources={','.join(expired) or 'unknown'}; "
+                        f"all_source_outage_seconds={recovery_snapshot['all_source_outage_seconds']}; "
+                        f"reason={recovery_snapshot['restart_reason']}"
+                    )
             if not monitor_snapshot["ready"]:
-                if ready_once:
+                if ready_once and not args.monitor:
                     diagnostics.record_source_guard_failure(monitor_snapshot)
                     raise RuntimeError("one or more DeepStream source FPS streams stalled or became unmeasurable")
             elif not ready_once:
@@ -1882,7 +2111,8 @@ def main(argv: list[str] | None = None) -> int:
                     print("SIX-SOURCE FPS READY; visual approval remains separate. "
                           "The original wall-clock deadline is unchanged.", flush=True)
             if args.monitor and not ready_once and time.monotonic() >= startup_deadline:
-                raise RuntimeError("six-source startup did not complete within 120 seconds")
+                diagnostics.record_source_guard_failure(monitor_snapshot)
+                raise RecoveryRequired("six-source startup did not complete within 120 seconds")
             time.sleep(max(0.0, min(0.1, stop_deadline - time.monotonic())))
         if not ready_once:
             raise RuntimeError("six-source FPS readiness not established within startup budget")
@@ -1899,7 +2129,7 @@ def main(argv: list[str] | None = None) -> int:
             container_state_before_cleanup = _inspect_owned_container(
                 owned_name, redactor, deadline=run_deadline)
         print(redactor.sanitize_exception(exc), file=sys.stderr)
-        return 2
+        return RECOVERY_RESTART_EXIT_CODE if isinstance(exc, RecoveryRequired) else 2
     finally:
         for sig in old_handlers:
             signal.signal(sig, signal.SIG_IGN)
@@ -2043,6 +2273,11 @@ def main(argv: list[str] | None = None) -> int:
             except TimeoutError:
                 pass
             child_output_drained = not getattr(pump, "is_alive", lambda: False)()
+        if console_relay is not None:
+            console_relay.finish(0.25)
+            if console_relay.dropped:
+                print(f"CHILD_CONSOLE_LINES_DROPPED count={console_relay.dropped}",
+                      file=sys.stderr, flush=True)
         if camera_wall is not None:
             try:
                 camera_wall.wait(timeout=_budget_timeout(run_deadline, 2))

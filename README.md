@@ -50,6 +50,8 @@ The test command runs Python syntax, shell syntax and the retained regression su
 
 Use `bash scripts/start.sh` and `bash scripts/stop.sh` as the only daily entry points. Runtime safeguards and the original detector/tracker behavior are preserved.
 
+Daily monitoring keeps the 5 FPS per-source health gate, but a low reading marks that camera DEGRADED/RECONNECTING instead of immediately stopping all six sources. Native RTSP reconnect gets up to `SIX_LIVE_RECOVERY_GRACE_SECONDS` (default 60 seconds; allowed range 45–60). A temporary single-camera outage leaves the other sources running and marks the affected tile offline/reconnecting until a fresh frame arrives. If any source remains unhealthy for the full grace after native retries, the launcher requests a controlled full-pipeline restart; the all-six outage uses the same bounded grace. The supervisor verifies that the previous child released its container, source locks and preview/telemetry IPC before retrying with a bounded 5/10/20/40/60-second backoff. Fatal/unsafe exits are not retried. `bash scripts/stop.sh` cancels the supervisor, pending backoff and its child cleanly.
+
 ## Release integrity
 
 Daily startup reads model and native viewer pins from `models/manifest.json`. Both the shell entry point and Python launcher check the native viewer SHA256. The Python launcher also verifies the engine hash before live execution. Check local assets without opening a camera:
