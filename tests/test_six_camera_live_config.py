@@ -111,6 +111,7 @@ def test_existing_per_camera_low_latency_profile_reaches_deepstream_sources(tmp_
         if index == 3:
             row["decoder_extra_surfaces"] = 8
         rows.append(row)
+        monkeypatch.delenv(camera_id.replace("-", "_") + "_URI", raising=False)
         prefix = camera_id.replace("-", "_") + "_RTSP_"
         monkeypatch.delenv(prefix + "USERNAME", raising=False)
         monkeypatch.delenv(prefix + "PASSWORD", raising=False)
@@ -316,7 +317,7 @@ def test_check_mode_never_starts_docker(monkeypatch, tmp_path, capsys):
                                     "image": "sha256:synthetic"}))
     monkeypatch.setattr(module, "PLATFORM", platform)
     monkeypatch.setattr(module, "load_settings",
-                        lambda unused: SimpleNamespace(cameras=[
+                        lambda: SimpleNamespace(cameras=[
                             SimpleNamespace(camera_id=x.camera_id, uri=x.uri,
                                             username=x.username, password=x.password)
                             for x in cameras()
@@ -354,7 +355,7 @@ def test_run_requires_explicit_rtsp_authorization_not_custom_network_attestation
                                     "image": "sha256:synthetic"}))
     monkeypatch.setattr(module, "PLATFORM", platform)
     monkeypatch.setattr(module, "load_settings",
-                        lambda unused: SimpleNamespace(cameras=[
+                        lambda: SimpleNamespace(cameras=[
                             SimpleNamespace(camera_id=x.camera_id, uri=x.uri,
                                             username=x.username, password=x.password)
                             for x in cameras()

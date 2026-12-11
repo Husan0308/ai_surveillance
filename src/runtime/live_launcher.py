@@ -36,6 +36,7 @@ from src.runtime.live_health import SourceFpsMonitor
 from src.camera.camera_config import load_settings
 from src.camera.source_ownership import SourceOwnership
 from src.runtime.runtime_python import runtime_python
+from src.runtime.release_manifest import file_sha256, verify_sha256
 from src.camera.credential_redaction import (
     CredentialRedactor, child_environment_without_camera_secrets,
 )
@@ -1502,6 +1503,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--network", default="bridge",
                         help="existing Docker bridge network (default: bridge)")
     parser.add_argument("--expected-engine-sha256", help="known-good batch-6 engine SHA256 from the validated manifest")
+    parser.add_argument("--expected-viewer-sha256", help="known-good native viewer SHA256 from the validated manifest")
     parser.add_argument("--check", action="store_true", help="no Docker/RTSP connection")
     parser.add_argument("--run", action="store_true", help="bounded physical RTSP run")
     parser.add_argument("--monitor", action="store_true",
@@ -1634,7 +1636,7 @@ def main(argv: list[str] | None = None) -> int:
     child_output_drained = pump is None
     mosaic_binary_sha256 = None
     try:
-        settings = load_settings(ROOT / "config/cameras.yaml")
+        settings = load_settings()
         cameras = configured_cameras(settings)
         for cam in cameras:
             redactor.add_credentials(username=cam.username, password=cam.password, uri=cam.uri)
@@ -1648,8 +1650,12 @@ def main(argv: list[str] | None = None) -> int:
             if (not mosaic_binary.is_file() or not os.access(mosaic_binary, os.X_OK)
                     or not mosaic_binary.is_relative_to(runtime_root)):
                 raise ValueError("mosaic viewer binary must be executable and staged below .runtime")
-                with mosaic_binary.open("rb") as stream:
-                    mosaic_binary_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+            if args.run or args.expected_viewer_sha256:
+                if not args.expected_viewer_sha256:
+                    raise ValueError("a verified native viewer SHA256 is required for mosaic execution")
+                mosaic_binary_sha256 = verify_sha256(mosaic_binary, args.expected_viewer_sha256.strip().lower(), "native viewer")
+            else:
+                mosaic_binary_sha256 = file_sha256(mosaic_binary)
         platform = json.loads(PLATFORM.read_text(encoding="utf-8"))
         models = {key: path.name for key, path in model_files.items()}
         public = {
@@ -1664,6 +1670,8 @@ def main(argv: list[str] | None = None) -> int:
             "mosaic_preview_rate_fps": DEFAULT_PUBLISH_RATE_FPS if args.mosaic_preview else None,
         }
         if args.check:
+            if args.expected_engine_sha256:
+                verify_sha256(model_files["model-engine-file"], args.expected_engine_sha256.strip().lower(), "batch-6 engine")
             print(json.dumps(public, indent=2))
             print("CONFIG PREPARATION: PASS; LIVE RTSP NOT STARTED")
             return 0
@@ -1674,9 +1682,7 @@ def main(argv: list[str] | None = None) -> int:
         expected = (args.expected_engine_sha256 or "").strip().lower()
         if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
             raise RuntimeError("a verified 64-digit batch-6 engine SHA256 is required for live execution")
-        digest = hashlib.sha256(model_files["model-engine-file"].read_bytes()).hexdigest()
-        if digest != expected:
-            raise RuntimeError("batch-6 engine hash differs from validated evidence")
+        verify_sha256(model_files["model-engine-file"], expected, "batch-6 engine")
         if args.mosaic_preview:
             display, xauth = None, None
             if args.monitor:

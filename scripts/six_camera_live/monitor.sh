@@ -53,19 +53,24 @@ case "${1:-}" in
     # Local six-camera view candidate filters the known empty-floor/sofa false
     # person boxes before NvDCF. Detector model/config and accepted assets are
     # unchanged. Fail closed if this locally staged, hash-pinned viewer is absent.
-    monitor_viewer="$monitor_root/.runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app"
-    if ! printf '%s  %s\n' \
-      'a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6' \
-      "$monitor_viewer" | sha256sum --check --status; then
-      echo 'START BLOCKED: staged person-filter viewer is missing or changed; restore the pinned local candidate.' >&2
+    # Resolve release paths and pins without importing GPU or UI dependencies.
+    if ! release_values="$(/usr/bin/python3 -m src.runtime.release_manifest --shell-values)"; then
+      echo 'START BLOCKED: invalid release manifest.' >&2
       exit 2
     fi
-    models_root="$monitor_root/.runtime/six-source-recorded-validation-20261024-r1"
-    infer_config="$monitor_root/.runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt"
-    # Portable local assets are selected explicitly by placing infer_config.txt in models/.
-    if [[ -f "$monitor_root/models/infer_config.txt" ]]; then
-      models_root="$monitor_root/models"
-      infer_config="$models_root/infer_config.txt"
+    mapfile -t release <<< "$release_values"
+    if (( ${#release[@]} != 5 )); then
+      echo 'START BLOCKED: invalid release fields.' >&2
+      exit 2
+    fi
+    monitor_viewer="${release[0]}"
+    viewer_sha256="${release[1]}"
+    infer_config="${release[2]}"
+    models_root="${release[3]}"
+    engine_sha256="${release[4]}"
+    if [[ ! -x "$monitor_viewer" ]] || ! printf '%s  %s\n' "$viewer_sha256" "$monitor_viewer" | sha256sum --check --status; then
+      echo 'START BLOCKED: staged person-filter viewer is missing or changed; restore the pinned local candidate.' >&2
+      exit 2
     fi
     fullscreen_args=()
     if ((verify_fullscreen)); then
@@ -94,7 +99,7 @@ case "${1:-}" in
       --run --monitor --authorize-physical-rtsp --network bridge \
       --infer-config "$infer_config" \
       --models-root "$models_root" \
-      --expected-engine-sha256 '3b75d51182b9f4679c328ac339e5d063dde681874f83e388792a933f34e9e3d2' \
+      --expected-engine-sha256 "$engine_sha256" --expected-viewer-sha256 "$viewer_sha256" \
       --mosaic-preview --mosaic-viewer-binary "$monitor_viewer" \
       --publish-ml-telemetry \
       "${fullscreen_args[@]}" "${duration_args[@]}"

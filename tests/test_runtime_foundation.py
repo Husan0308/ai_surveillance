@@ -122,6 +122,8 @@ class ShellResolutionTest(InterpreterResolutionTest):
         launcher = (ROOT / "scripts/six_camera_live/monitor.sh").read_text()
         self.assertLess(launcher.index("sha256sum --check"), launcher.index("exec \"$monitor_python\""))
         self.assertIn("--expected-engine-sha256", launcher)
+        self.assertIn("--expected-viewer-sha256", launcher)
+        self.assertIn("src.runtime.release_manifest --shell-values", launcher)
         self.assertIn("--authorize-physical-rtsp", launcher)
         self.assertIn("-m src.runtime.live_launcher", launcher)
 

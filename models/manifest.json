@@ -12,5 +12,6 @@
   "viewer_path": ".runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app",
   "legacy_models_root": ".runtime/six-source-recorded-validation-20261024-r1",
   "legacy_infer_config": ".runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt",
-  "notes": "Restore the exact authorized model, labels, engine, and inference config privately. Engine is platform-specific; do not bypass pinned checks."
+  "notes": "Restore the exact authorized model, labels, engine, and inference config privately. Engine is platform-specific; do not bypass pinned checks.",
+  "monitor_sha256": "7bbd5324fcc110139626942a07086818c9a4254aacfc4d70876c25d81a2b72b0"
 }

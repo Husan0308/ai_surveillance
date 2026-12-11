@@ -184,7 +184,7 @@ labelfile-path=/models/labels
     monkeypatch.setattr(live, "MOSAIC_PREVIEW_PATH", str(tmp_path / "ipc/preview.bin"))
     monkeypatch.setattr(live, "MOSAIC_FULLSCREEN_PREVIEW_PATH", str(tmp_path / "ipc/fullscreen.bin"))
     monkeypatch.setattr(live, "MOSAIC_FULLSCREEN_REQUEST_PATH", str(tmp_path / "ipc/fullscreen-request"))
-    monkeypatch.setattr(live, "load_settings", lambda unused: None)
+    monkeypatch.setattr(live, "load_settings", lambda: None)
     monkeypatch.setattr(live, "configured_cameras", lambda unused: camera_list)
     monkeypatch.setattr(live, "nvr_sessions_preflight", lambda *args: None)
     monkeypatch.setattr(live, "checked_network", lambda *args: None)
@@ -200,6 +200,7 @@ labelfile-path=/models/labels
     args = ["--run", "--authorize-physical-rtsp", "--duration", "60",
             "--infer-config", str(infer), "--models-root", str(model_dir),
             "--expected-engine-sha256", hashlib.sha256(b"synthetic").hexdigest(),
+            "--expected-viewer-sha256", hashlib.sha256(binary.read_bytes()).hexdigest(),
             "--mosaic-preview", "--mosaic-viewer-binary", str(binary)]
     state.clock, state.args, state.root = clock, args, tmp_path
     return state
@@ -1142,8 +1143,10 @@ def test_monitor_script_pins_the_local_person_filter_viewer_and_fullscreen_optio
 
     script = (Path(__file__).resolve().parents[1] / "scripts/six_camera_live/monitor.sh")
     text = script.read_text(encoding="utf-8")
-    assert ".runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app" in text
-    assert "a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6" in text
+    release = json.loads((script.parents[2] / "models/manifest.json").read_text())
+    assert release["viewer_path"].startswith(".runtime/six-camera-person-filter-v1/")
+    assert "src.runtime.release_manifest --shell-values" in text
+    assert '--expected-viewer-sha256 "$viewer_sha256"' in text
     assert "2602a28a191e3b8671e5e9e4d4fda1fc98d428b70b2d4235bfea8684c269483e" not in text
     assert "empty-floor/sofa false" in text
     assert ".runtime/fullscreen-quality-fix-20261026-r2/" not in text
@@ -1175,3 +1178,10 @@ def test_opt_in_gdb_reaches_actual_launcher_and_preserves_failure(runner, monkey
     assert '--cap-add=SYS_PTRACE' in runner.launched[0][1]
     assert '/diag/target.py' in runner.launched[0][1][-1]
     assert_released(runner)
+
+
+def test_native_viewer_hash_mismatch_blocks_before_container_launch(runner):
+    index = runner.args.index("--expected-viewer-sha256") + 1
+    runner.args[index] = "0" * 64
+    assert live.main(runner.args) != 0
+    assert not runner.launched

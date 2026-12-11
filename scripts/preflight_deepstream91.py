@@ -69,9 +69,7 @@ def main() -> int:
     try:
         from src.camera.camera_config import load_settings
 
-        import os
-        config = Path(os.environ.get("CAMERA_CONFIG", "config/cameras.yaml"))
-        settings = load_settings(config if config.is_absolute() else ROOT / config)
+        settings = load_settings()
         gpu_id = settings.gpu_id
         ids = [camera.camera_id for camera in settings.cameras]
         result["cameras"] = {cid: "CONFIGURED_NOT_TESTED" for cid in ids}

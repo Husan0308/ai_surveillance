@@ -30,12 +30,14 @@ ROOT_TEXT = str(ROOT)
 if ROOT_TEXT not in sys.path:
     sys.path.insert(0, ROOT_TEXT)
 from src.runtime.deployment import local_health_urls
+from src.runtime.release_manifest import load_release
 
 RUNTIME = ROOT / '.runtime/six-camera-soak'
 MONITOR = ROOT / 'scripts/six_camera_live/monitor.sh'
-VIEWER = ROOT / '.runtime/six-camera-person-filter-v1/sources/apps/sample_apps/deepstream-app/deepstream-app'
-MONITOR_HASH = 'b6197506fd9f72ff89e148e1111acb94b279fbd1779d7460bc50db34b786b5cd'
-VIEWER_HASH = 'a145783ea643207196bfade652570ec0f034620d232cd87a87ef87f11f5a9cb6'
+RELEASE = load_release(ROOT)
+VIEWER = RELEASE.viewer
+MONITOR_HASH = RELEASE.monitor_sha256
+VIEWER_HASH = RELEASE.viewer_sha256
 PARITY_LAUNCHER = ROOT / '.runtime/deepstream-fix6-upstream-20261031/host/services/gpu/runtime/live_launcher.py'
 PARITY_VIEWER = ROOT / '.runtime/deepstream-fix7c-live-20261101/deepstream-app'
 PARITY_LAUNCHER_HASH = 'd2ddca7a892c93d69eab53740fdac5ae1334d880f939776a8d26a07dd85bc626'

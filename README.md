@@ -40,7 +40,7 @@ bash scripts/stop.sh
 
 Restore the SHA256-pinned native viewer and the model/labels/engine/inference config before starting. The manifest in `models/manifest.json` identifies the existing required assets. The start script accepts a restored `models/infer_config.txt` and model directory, or the original ignored .runtime locations. The repository does not contain the complete custom NVIDIA source tree or model weights. A fresh clone alone cannot yet run the physical camera pipeline. Keep private assets and secrets out of public Git. Do not bypass hashes or install an unvalidated viewer.
 
-`scripts/build.sh SOURCE_APP NEW_BUILD_DIR` prepares a native build tree from the authorized custom source backup, then compiles it with the matching DeepStream/CUDA SDK. This creates a candidate only; it does not replace or repin the production viewer.
+`scripts/build.sh SOURCE_APP NEW_BUILD_DIR` prepares a native build tree from the authorized custom source backup, then compiles it with the matching DeepStream/CUDA SDK. Run it in the matching SDK build environment; the custom source backup and DeepStream SDK source are mandatory. It stages the SDK helper, applies or confirms the reviewed person-filter patch in the isolated copy, performs a clean build, and rejects retired native monitor alarm/hard-exit symbols. This creates a candidate only; it does not replace or repin the production viewer.
 
 ```bash
 bash scripts/test.sh
@@ -50,4 +50,18 @@ The test command runs Python syntax, shell syntax and the retained regression su
 
 Use `bash scripts/start.sh` and `bash scripts/stop.sh` as the only daily entry points. Runtime safeguards and the original detector/tracker behavior are preserved.
 
-Migration verification: the daily monitor shell script was checked with Bash syntax validation and a missing-viewer fail-closed test. Full regression, native compilation and physical-camera acceptance were not executed in this environment.
+## Release integrity
+
+Daily startup reads model and native viewer pins from `models/manifest.json`. Both the shell entry point and Python launcher check the native viewer SHA256. The Python launcher also verifies the engine hash before live execution. Check local assets without opening a camera:
+
+```bash
+python3 -m src.runtime.release_manifest --check-assets
+```
+
+Camera URI overrides (`CAM_01_URI` through `CAM_06_URI`) and `CAMERA_CONFIG` are honored. Leave the optional URI overrides blank to use the selected YAML file. Existing `.env` values take precedence; clear obsolete overrides before migrating sites. Never overwrite a working private `.env` with the example. Relative configuration paths resolve from the project root. Credentials stay separate from RTSP URIs. The six-channel mapping, TCP-only transport, and single authorized NVR contract remain in force.
+
+The exact custom native source and model assets must still be restored privately. A fresh clone is not sufficient for live execution. Full regression, native compilation and physical-camera acceptance are not established by this change.
+
+## Validation scope
+
+The release/configuration regression file `tests/test_release_manifest.py` passed 16 CPU-only tests on byte-identical copies of the reviewed files (Git blob hashes verified). Separate Bash syntax and isolated shell checks covered missing/tampered native viewers, missing native source, asset preflight, manifest argument forwarding and stop dispatch. These are not a full checkout test or production acceptance. Run `bash scripts/test.sh` on the supported host; the two historical native harnesses requiring external source/header files must be compiled separately once the matching source is restored. Do not count skipped or unavailable tests as passed.

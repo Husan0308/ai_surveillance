@@ -11,6 +11,12 @@ import pytest
 os.environ["API_HOST"] = "127.0.0.1"
 os.environ["ML_HOST"] = "127.0.0.1"
 os.environ.pop("SURVEILLANCE_API_TOKEN", None)
+# Offline tests use synthetic settings, never the operator's site credentials.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+os.environ.pop("CAMERA_CONFIG", None)
+for _name in tuple(os.environ):
+    if (_name.startswith("CAM_") and (_name.endswith("_URI") or "_RTSP_" in _name)) or _name in {"SURVEILLANCE_RTSP_USERNAME", "SURVEILLANCE_RTSP_PASSWORD"}:
+        os.environ.pop(_name, None)
 
 
 @pytest.fixture
