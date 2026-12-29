@@ -14,6 +14,30 @@ or second camera reader. The former custom viewer and its CAM-02 floor and
 CAM-03 sofa suppression rules have been removed. Check those scenes for
 false positives after switching.
 
+## Switch an existing checkout
+
+Stop the viewer and deactivate any active virtual environment. Save local code
+changes first. Run these commands from the existing repository on the workstation.
+
+```bash
+git fetch origin &&
+git switch --no-overwrite-ignore clean/deepstream-detection-tracking &&
+git merge --ff-only origin/clean/deepstream-detection-tracking &&
+bash scripts/setup.sh --fresh
+```
+
+Git removes the retired tracked files during the switch. The optional
+`--fresh` step moves leftover service, experiment, calibration, documentation
+and test directories, old viewer binaries, Python environments and caches into
+a private sibling directory. It prints the backup path before moving files.
+[The exact list](scripts/fresh.py) excludes `.env`, `models/`, camera locks
+and the two PeopleNet asset directories below. Other local files stay in place.
+To restore an archived file, copy its relative path from the backup. A plain
+`git switch` alone leaves local caches in place.
+
+After a fresh setup, continue at step 3 below. Add `NVR_ENDPOINT` if your old
+`.env` only holds credentials. For a new clone, use the regular setup below.
+
 ## Workstation setup
 
 Use Linux x86-64, Python 3.11+ with venv, Docker with NVIDIA Container Toolkit,
