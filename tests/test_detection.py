@@ -44,7 +44,7 @@ def test_load_existing_tuned_profile_with_pinned_engine(project, monkeypatch):
     old = project / pipeline.PRIOR_MODELS
     old.mkdir(parents=True)
     (project / "models/peoplenet.onnx").rename(old / "peoplenet.onnx")
-    shutil.copy(project / "models/labels.txt", old)
+    shutil.copy(project / "config/labels.txt", old)
     (old / "peoplenet.engine").write_bytes(b"engine")
     path = project / pipeline.PRIOR_INFER
     path.parent.mkdir(parents=True)
@@ -82,7 +82,7 @@ def test_reject_symlink_to_unrelated_file(project):
 
 @pytest.mark.parametrize("label", ["car\nbag\nface", "Person\nFace", ""])
 def test_wrong_labels(project, label):
-    (project / "models/labels.txt").write_text(label)
+    (project / "config/labels.txt").write_text(label)
     with pytest.raises(ValueError):
         pipeline.detector(project, {})
 
@@ -91,3 +91,27 @@ def test_lfs_pointer_is_not_a_model(project):
     (project / "models/peoplenet.onnx").write_text("version https://git-lfs.github.com/spec/v1\n")
     with pytest.raises(ValueError, match="pointer"):
         pipeline.detector(project, {})
+
+
+def test_v3_local_profile_uses_local_labels_and_original_engine_pin(project, monkeypatch):
+    models = project / "models"
+    (models / "labels.txt").write_text("person\nbag\nface\n")
+    profile = (project / "config/peoplenet.txt").read_text().replace("0.23", "0.35")
+    (models / "infer_config.txt").write_text(profile)
+    (models / "peoplenet.engine").write_bytes(b"v3")
+    pin = hashlib.sha256(b"v3").hexdigest()
+    with pytest.raises(ValueError, match="unverified"):
+        pipeline.detector(project, {"PEOPLENET_ENGINE_SHA256": pin})
+    monkeypatch.setattr(pipeline, "PRIOR_ENGINE", pin)
+    cfg, mounts = pipeline.detector(project, {})
+    assert "pre-cluster-threshold=0.35" in cfg
+    assert mounts["/models/labels.txt"] == models / "labels.txt"
+    assert mounts["/models/peoplenet.engine"] == models / "peoplenet.engine"
+
+
+def test_builtin_labels_do_not_replace_private_labels(project):
+    private = project / "models/labels.txt"
+    private.write_text("private v3 content")
+    _, mounts = pipeline.detector(project, {})
+    assert mounts["/models/labels.txt"] == project / "config/labels.txt"
+    assert private.read_text() == "private v3 content"

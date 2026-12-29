@@ -57,7 +57,13 @@ def test_fresh_preserves_inputs_and_moves_only_retired_paths(checkout):
 
 
 @pytest.mark.parametrize(
-    "name", ["six-live-preview.lock", "person-live.lock", "camera-owner-locks/CAM-04.lock"]
+    "name",
+    [
+        "six-live-supervisor.lock",
+        "six-live-preview.lock",
+        "person-live.lock",
+        "camera-owner-locks/CAM-04.lock",
+    ],
 )
 def test_active_viewer_prevents_cleanup(checkout, name):
     lock = checkout / ".runtime" / name
@@ -89,3 +95,36 @@ def test_move_failure_restores_earlier_moves(checkout, monkeypatch):
         fresh(checkout)
     assert (checkout / "services/old.cache").is_file()
     assert (checkout / ".runtime/full-stack-venv/old").is_file()
+
+
+def test_v3_source_and_native_leftovers_are_archived(checkout):
+    for name in (
+        "native",
+        "src/camera",
+        "src/detection",
+        "src/ipc",
+        "src/runtime",
+        "src/tracking",
+        "src/ui",
+        ".runtime/native-viewer",
+    ):
+        directory = checkout / name
+        directory.mkdir(parents=True)
+        (directory / "old").touch()
+    (checkout / "src/camera.py").touch()
+    (checkout / "src/runtime.py").touch()
+    backup = fresh(checkout)
+    for name in (
+        "native",
+        "src/camera",
+        "src/detection",
+        "src/ipc",
+        "src/runtime",
+        "src/tracking",
+        "src/ui",
+        ".runtime/native-viewer",
+    ):
+        assert (backup / name / "old").exists()
+        assert not (checkout / name).exists()
+    assert (checkout / "src/camera.py").exists()
+    assert (checkout / "src/runtime.py").exists()

@@ -15,5 +15,6 @@ __pycache__/
 *.mkv
 *.h264
 models/*
-!models/labels.txt
+/config/cameras.local.yaml
+/native/deepstream/build/
 .codex/

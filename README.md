@@ -17,7 +17,12 @@ false positives after switching.
 ## Switch an existing checkout
 
 Stop the viewer and deactivate any active virtual environment. Save local code
-changes first. Run these commands from the existing repository on the workstation.
+changes first. On `cleanup/minimal-production-v3`, use `bash scripts/stop.sh`
+if the supervisor is active. To keep edits to tracked files and staged patches
+locally, use `git stash push -m "v3 patches before clean switch"` on the old
+branch. Leave that stash there. To restore the staged and unstaged state later,
+return to the original branch and use `git stash apply --index` with the matching
+entry from `git stash list`. Run the switch from the existing project root.
 
 ```bash
 git fetch origin &&
@@ -67,7 +72,12 @@ and reconnect settings are applied to all six sources.
 
 ## Model inputs
 
-- **Existing workstation**. If `models/peoplenet.onnx` is absent, the launcher
+- **Minimal production v3**. If `models/infer_config.txt` exists, it takes
+  precedence. The launcher resolves the original labels, ONNX and pinned
+  engine under `models/`. Keep these private files together. The default
+  labels in `config/labels.txt` leave the local `models/labels.txt` untouched.
+- **Earlier workstation**. If both the v3 profile and `models/peoplenet.onnx`
+  are absent, the launcher
   recognizes the existing `.runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt`
   and resolves its files beneath `.runtime/six-source-recorded-validation-20261024-r1/`.
   It preserves the local detector tuning and checks the original batch-6

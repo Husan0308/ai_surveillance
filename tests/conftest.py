@@ -15,7 +15,6 @@ def project(tmp_path: Path, monkeypatch) -> Path:
     shutil.copytree(ROOT / "config", tmp_path / "config")
     models = tmp_path / "models"
     models.mkdir()
-    shutil.copyfile(ROOT / "models/labels.txt", models / "labels.txt")
     (models / "peoplenet.onnx").write_bytes(b"unit-test-model")
     (tmp_path / ".env").write_text(
         "SURVEILLANCE_RTSP_USERNAME=user@local\n"

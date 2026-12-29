@@ -10,6 +10,14 @@ from pathlib import Path
 # These belong to the retired pipeline. Keep .env, models, camera locks,
 # calibrated inference assets, recordings outside the old folders, and user files.
 RETIRED = (
+    "native",
+    "src/camera",
+    "src/detection",
+    "src/ipc",
+    "src/runtime",
+    "src/tracking",
+    "src/ui",
+    ".runtime/native-viewer",
     "services",
     "shared",
     "deploy",
@@ -48,7 +56,11 @@ def fresh(root: Path) -> Path | None:
         raise RuntimeError("Cannot verify the local runtime locks")
 
     with ExitStack() as stack:
-        locks = [runtime / "person-live.lock", runtime / "six-live-preview.lock"]
+        locks = [
+            runtime / "person-live.lock",
+            runtime / "six-live-preview.lock",
+            runtime / "six-live-supervisor.lock",
+        ]
         locks.extend((runtime / "camera-owner-locks").glob("CAM-*.lock"))
         for lock in locks:
             if lock.is_file():

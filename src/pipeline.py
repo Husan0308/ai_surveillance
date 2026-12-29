@@ -33,9 +33,21 @@ def render(cfg: configparser.ConfigParser) -> str:
 
 def detector(root: Path, env: dict) -> tuple[str, dict[str, Path]]:
     """Resolve only the three detector inputs. Never mount a whole runtime directory."""
-    prior = (root / PRIOR_INFER).is_file() and not (root / "models/peoplenet.onnx").exists()
-    folder = (root / (PRIOR_MODELS if prior else "models")).resolve()
-    cfg = read_ini(root / (PRIOR_INFER if prior else "config/peoplenet.txt"))
+    folder = (root / "models").resolve()
+    # Preserve the v3 workstation profile, including its original engine pin.
+    profile = folder / "infer_config.txt"
+    if not profile.is_file():
+        if (root / PRIOR_INFER).is_file() and not (folder / "peoplenet.onnx").exists():
+            folder = (root / PRIOR_MODELS).resolve()
+            profile = root / PRIOR_INFER
+        else:
+            profile = root / "config/peoplenet.txt"
+    prior = profile != root / "config/peoplenet.txt"
+    if not folder.is_relative_to(root.resolve()) or not profile.resolve().is_relative_to(
+        root.resolve()
+    ):
+        raise ValueError("detector assets must belong to the checkout")
+    cfg = read_ini(profile)
     props = cfg["property"]
     expected = {
         "batch-size": "6",
@@ -60,6 +72,9 @@ def detector(root: Path, env: dict) -> tuple[str, dict[str, Path]]:
         local = (folder / path.relative_to("/models")).resolve()
         if not local.is_relative_to(folder):
             raise ValueError(f"{key} escaped model directory")
+        if key == "labelfile-path" and not prior and path == Path("/models/labels.txt"):
+            # Keep the built-in labels separate from any ignored v3 models/labels.txt.
+            local = root / "config/labels.txt"
         if key == "model-engine-file" and not prior and not local.exists():
             if env.get("PEOPLENET_ENGINE_SHA256"):
                 raise ValueError("pinned engine missing")
