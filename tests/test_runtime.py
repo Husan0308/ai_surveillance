@@ -45,15 +45,14 @@ assert 'SURVEILLANCE_RTSP_PASSWORD' not in os.environ
 assert 'rtsp://' not in str(sys.argv)
 work=pathlib.Path(sys.argv[sys.argv.index('--cidfile')+1]).parent
 (work/'cid').write_text(cid)
-if 'nvvideotestsrc' in sys.argv:
-    assert 'nveglglessink' in sys.argv and 'num-buffers=150' in sys.argv
+if 'nvvideotestsrc' in sys.argv[-1]:
+    assert sys.argv[sys.argv.index('--entrypoint')+1]=='/bin/sh'
+    assert sys.argv[-2]=='-ec'
     assert sys.argv[sys.argv.index('--network')+1]=='none'
     assert 'ds-person-display-'+str(os.getuid()) in sys.argv
     assert not any('/models/' in arg for arg in sys.argv)
     assert not sys.stdin.buffer.read()
-    if os.getenv("MESA_ERROR"):
-        print('MESA: error: Failed to attach to x11 shm', end='')
-    sys.exit(1 if os.getenv('FAIL') else 0)
+    os.execv('/bin/sh', ['/bin/sh', *sys.argv[-2:]])
 with tarfile.open(fileobj=sys.stdin.buffer, mode='r|') as data:
     app=data.extractfile(data.next()).read().decode()
     infer=data.extractfile(data.next()).read().decode()
@@ -87,6 +86,30 @@ else:
 """
     )
     docker.chmod(0o700)
+    gst = project / "gst-launch-1.0"
+    gst.write_text(
+        f"#!{sys.executable}\n"
+        + r"""
+import os,sys,pathlib
+root=pathlib.Path(__file__).parent
+assert sys.argv[1:3]==['-e', 'nvvideotestsrc']
+assert sys.argv[4:8]==['!', 'video/x-raw(memory:NVMM),width=1280,height=720,framerate=30/1', '!', 'queue']
+if 'fakesink' in sys.argv:
+    assert sys.argv[3]=='num-buffers=2' and sys.argv[8:]==['!', 'fakesink', 'sync=false']
+    if os.getenv('FAIL_SOURCE'):
+        sys.exit(255)
+    (root/'frames').touch()
+    sys.exit(0)
+assert (root/'frames').exists()
+assert sys.argv[3]=='num-buffers=150' and sys.argv[8:]==['!', 'nveglglessink', 'sync=true']
+if os.getenv("MESA_ERROR"):
+    print('MESA: error: Failed to attach to x11 shm', end='')
+if os.getenv("FAIL"):
+    print('Failed to set pipeline to PAUSED.', file=sys.stderr)
+    sys.exit(255)
+"""
+    )
+    gst.chmod(0o700)
     monkeypatch.setenv("PATH", str(project))
     monkeypatch.setattr(runtime, "display_args", list)
     monkeypatch.setattr("src.main.preflight", lambda _: None)
@@ -156,7 +179,8 @@ def test_display_vendor_and_ipc_selection(tmp_path, monkeypatch, probe, host_ipc
     args = runtime.command({}, tmp_path, None, display_test=probe, host_ipc=host_ipc)
     assert "XAUTHORITY=/run/xauth" in args and "DISPLAY=:12.0" in args
     assert args[args.index("--network") + 1] == ("none" if probe else "bridge")
-    assert ("nvvideotestsrc" in args) == probe
+    assert ("nvvideotestsrc" in args[-1]) == probe
+    assert ("GST_DEBUG=2,GST_PLUGIN_LOADING:0" in args) == probe
     if host_ipc:
         assert "--ipc=host" in args and "--ipc=private" not in args
         assert "__EGL_VENDOR" not in str(args) and "__NV_PRIME" not in str(args)
@@ -176,6 +200,7 @@ def test_display_test_needs_no_credentials_or_models(fake_docker, capsys, option
     assert main(["display", *options], fake_docker) == 0
     out = capsys.readouterr().out
     assert "color bars" in out and "Six camera streams ready" not in out
+    assert out.index("[1/2]") < out.index("[2/2]") < out.index("Display test finished")
     assert ("shares the host IPC" in out) == bool(options)
     assert not list((fake_docker / ".runtime").iterdir())
 
@@ -190,7 +215,18 @@ def test_mesa_error_fails_even_when_docker_reports_success(fake_docker, monkeypa
 def test_failed_egl_pipeline(fake_docker, monkeypatch, capsys):
     monkeypatch.setenv("FAIL", "1")
     assert main(["display"], fake_docker) == 1
-    assert "EGL display test exited" in capsys.readouterr().err
+    result = capsys.readouterr()
+    assert "[2/2] GPU frame test passed" in result.out
+    assert "Failed to set pipeline to PAUSED" in result.out
+    assert "EGL display test exited with code 255" in result.err
+
+
+def test_failed_frame_source_skips_window(fake_docker, monkeypatch, capsys):
+    monkeypatch.setenv("FAIL_SOURCE", "1")
+    assert main(["display"], fake_docker) == 1
+    result = capsys.readouterr()
+    assert "[1/2]" in result.out and "[2/2]" not in result.out
+    assert "GPU frame test failed before opening" in result.err
 
 
 @pytest.mark.parametrize(

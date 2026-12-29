@@ -22,6 +22,15 @@ ENTRY = (
     "umask 077; tar -xf - -C /run/live; "
     "exec stdbuf -oL -eL deepstream-app -c /run/live/app.txt --tiledtext"
 )
+# Test the same source and caps first without opening a window. Both commands
+# share the temporary plugin registry. Neither has camera or model inputs.
+DISPLAY_TEST = """
+caps='video/x-raw(memory:NVMM),width=1280,height=720,framerate=30/1'
+echo '[1/2] Testing GPU frames without a window'
+gst-launch-1.0 -e nvvideotestsrc num-buffers=2 ! "$caps" ! queue ! fakesink sync=false || exit 40
+echo "[2/2] GPU frame test passed. Opening EGL color bars on DISPLAY=$DISPLAY"
+exec gst-launch-1.0 -e nvvideotestsrc num-buffers=150 ! "$caps" ! queue ! nveglglessink sync=true
+"""
 
 
 def preflight(endpoint: str | None) -> None:
@@ -149,20 +158,15 @@ def command(
     if display_test:
         return [
             *args,
-            "--entrypoint",
-            "gst-launch-1.0",
-            IMAGE,
-            "-q",
             "-e",
-            "nvvideotestsrc",
-            "num-buffers=150",
-            "!",
-            "video/x-raw(memory:NVMM),width=1280,height=720,framerate=30/1",
-            "!",
-            "queue",
-            "!",
-            "nveglglessink",
-            "sync=true",
+            "GST_DEBUG=2,GST_PLUGIN_LOADING:0",
+            "-e",
+            "GST_DEBUG_NO_COLOR=1",
+            "--entrypoint",
+            "/bin/sh",
+            IMAGE,
+            "-ec",
+            DISPLAY_TEST,
         ]
     return [*args, "--entrypoint", "/bin/sh", IMAGE, "-ec", ENTRY]
 
@@ -363,6 +367,8 @@ def execute(
                 if not chunk:
                     status = proc.wait(timeout=5)
                     if display_test:
+                        if status == 40:
+                            raise RuntimeError("GPU frame test failed before opening the EGL window")
                         if status:
                             raise RuntimeError(f"EGL display test exited with code {status}")
                         return

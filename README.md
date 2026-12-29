@@ -148,6 +148,19 @@ runs `nvvideotestsrc` and `nveglglessink` in the same image with networking
 disabled, without loading models or reading camera settings. Check that you
 can see the bars even if the command exits successfully.
 
+The test prints two markers to help diagnose a failure to enter PAUSED.
+
+- `[1/2]` runs the source into a GStreamer fakesink. If this fails, inspect
+  the errors for the GPU, `nvvideotestsrc` or buffer allocation first.
+- `[2/2]` appears after the first pipeline finishes successfully. If this
+  stage fails, check the local X11 session and EGL rendering. The same
+  frame settings are used for both stages.
+
+The startup scanner can warn about unused plugins such as Triton or DVD
+readers. Neither stage uses these plugins. Keep the messages from both
+stages when reporting a failure. Extra GStreamer logging is enabled only
+for this camera-free test.
+
 If the default test fails on a mixed-GPU desktop, this optional X11 mode
 allows automatic EGL vendor selection and **shares the host IPC namespace**
 with the container for one run. This reduces isolation. Use it only on a
