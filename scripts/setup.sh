@@ -7,7 +7,7 @@ if (( $# > 1 )) || [[ $# == 1 && "$1" != "--fresh" ]]; then
     exit 2
 fi
 if [[ "${1:-}" == "--fresh" ]]; then
-    python3 -I -B scripts/fresh.py
+    python3 -I -B scripts/fresh.py --setup
     hash -r
 fi
 mkdir -p models

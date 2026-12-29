@@ -40,8 +40,24 @@ and the two PeopleNet asset directories below. Other local files stay in place.
 To restore an archived file, copy its relative path from the backup. A plain
 `git switch` alone leaves local caches in place.
 
-After a fresh setup, continue at step 3 below. Add `NVR_ENDPOINT` if your old
-`.env` only holds credentials. For a new clone, use the regular setup below.
+For a new clone, use the regular setup below. If you already ran setup and
+are migrating from `cleanup/minimal-production-v3` at `9e1a6da`, stop the viewer
+and run these commands in the same checkout.
+
+```bash
+.venv/bin/python -m scripts.fresh --migrate-v3
+.venv/bin/python -m src.main check
+```
+
+The first command fills a missing or blank `NVR_ENDPOINT` in your private
+`.env` file. It reads the old per-camera URI overrides and the selected
+private YAML or the v3 configuration from local Git history. It requires the
+six expected channels on a single recorder and leaves an existing valid
+endpoint alone. If the old profile is unavailable, set `NVR_ENDPOINT` manually.
+The command moves recognized v3 logs, reports and test fixtures from
+`.runtime/` into a private sibling backup. It preserves the installed environment,
+model files and locks. Moving the files does not reclaim disk space.
+Neither command opens an RTSP connection.
 
 ## Workstation setup
 
