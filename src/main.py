@@ -17,7 +17,7 @@ from .camera import IDS, settings, sources
 from .metadata import verify_tracks
 from .pipeline import application, detector, payload
 from .redaction import CredentialRedactor
-from .runtime import IMAGE, execute, preflight
+from .runtime import IMAGE, execute, preflight, recover_live
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,19 +45,23 @@ def ownership(runtime: Path):
 
 def request_stop(runtime: Path) -> None:
     lock = runtime / "person-live.lock"
-    if not lock.exists():
-        print("Already stopped")
-        return
-    with lock.open("rb") as handle:
-        deadline = time.monotonic() + 35
+    if runtime.is_symlink():
+        raise ValueError(".runtime must be a local directory")
+    runtime.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as handle:
+        deadline = time.monotonic() + 65
         while time.monotonic() < deadline:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                print("Live launcher stopped")
-                return
             except BlockingIOError:
                 (runtime / "person.stop").touch(mode=0o600)
                 time.sleep(0.2)
+                continue
+            recover_live(runtime.parent)
+            (runtime / "person.stop").unlink(missing_ok=True)
+            print("Live launcher stopped")
+            return
         raise RuntimeError("stop timed out, check the live terminal and docker ps")
 
 

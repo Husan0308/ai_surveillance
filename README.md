@@ -127,6 +127,14 @@ bash scripts/start.sh
 bash scripts/stop.sh
 ```
 
+If Docker reports a name conflict after an interrupted shutdown, run
+`bash scripts/stop.sh && bash scripts/start.sh` from the same checkout.
+Allow the stop command to finish. It waits for the live launcher lock and
+checks for a leftover container, even when the launcher has already exited.
+Recovery verifies the pinned image, user, entrypoint, command, automatic
+removal setting and local model mount before using the container's full ID.
+A different container with the same name is left alone.
+
 The GPU test replays the same clip as six inputs with container networking
 disabled. It checks the native tracker output for a valid Person bounding box
 and the same ID in at least three distinct frames **on each stream**. Temporary

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import selectors
+import signal
 import subprocess
 import time
 from collections.abc import Callable
@@ -121,29 +122,117 @@ def command(assets: dict[str, Path], work: Path, clip: Path | None) -> list[str]
     return [*args, "--entrypoint", "/bin/sh", IMAGE, "-ec", ENTRY]
 
 
-def shutdown(proc: subprocess.Popen, cidfile: Path) -> None:
-    """Use only the immutable ID written by this launch, even if the name was reused."""
-    if proc.poll() is not None:
+def _docker(*args: str, timeout: float = 5) -> subprocess.CompletedProcess:
+    # Ctrl+C belongs to the foreground launcher. It must not interrupt teardown.
+    return subprocess.run(
+        ["docker", *args],
+        check=False,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        start_new_session=True,
+        timeout=timeout,
+        env=child_environment_without_camera_secrets(),
+    )
+
+
+def _state(cid: str) -> str | None:
+    if not re.fullmatch("[0-9a-f]{64}", cid):
+        raise RuntimeError("Refusing an unverified container ID")
+    result = _docker(
+        "ps", "-a", "--no-trunc", "--filter", f"id={cid}", "--format", "{{.ID}} {{.State}}"
+    )
+    result.check_returncode()
+    if not result.stdout.strip():
+        return None
+    fields = result.stdout.split()
+    if len(fields) != 2 or fields[0] != cid:
+        raise RuntimeError("Could not verify Docker container state")
+    return fields[1]
+
+
+def _stop_owned(cid: str) -> None:
+    """Only act on a confirmed immutable ID and verify removal even after client errors."""
+    state = _state(cid)
+    for attempt in range(2):
+        if state not in ("running", "restarting", "paused"):
+            break
+        try:
+            result = _docker("stop", "-t", "15", cid, timeout=21)
+        except subprocess.TimeoutExpired:
+            state = _state(cid)
+            break
+        state = _state(cid)
+        if result.returncode not in (130, -signal.SIGINT) or attempt:
+            break
+    if state in ("created", "exited", "dead"):
+        # --rm may finish concurrently. Never force-remove a running container.
+        _docker("rm", cid)
+        state = _state(cid)
+    for _ in range(10):
+        if state != "removing":
+            break
+        time.sleep(0.2)
+        state = _state(cid)
+    if state is not None:
+        raise RuntimeError(f"Container {cid[:12]} still {state}. Run bash scripts/stop.sh again.")
+
+
+def recover_live(root: Path) -> None:
+    """Called by an explicit stop with the live lock held, including after a launcher crash."""
+    name = f"ds-person-live-{os.getuid()}"
+    result = _docker(
+        "ps", "-a", "--no-trunc", "--filter", f"name={name}", "--format", "{{.ID}} {{.Names}}"
+    )
+    result.check_returncode()
+    for row in result.stdout.splitlines():
+        cid, actual = row.split(maxsplit=1)
+        if actual != name:
+            continue
+        if not re.fullmatch("[0-9a-f]{64}", cid):
+            raise RuntimeError("Invalid Docker container ID")
+        info = _docker("container", "inspect", cid)
+        if info.returncode and _state(cid) is None:
+            return
+        info.check_returncode()
+        (item,) = json.loads(info.stdout)
+        cfg = item["Config"]
+        owned_model = any(
+            mount["Destination"] == "/models/peoplenet.onnx"
+            and mount["Type"] == "bind"
+            and Path(mount["Source"]).resolve().is_relative_to(root.resolve())
+            for mount in item["Mounts"]
+        )
+        if not (
+            item["Id"] == cid
+            and item["Name"] == "/" + name
+            and owned_model
+            and item["HostConfig"]["AutoRemove"] is True
+            and cfg["Image"] == IMAGE
+            and cfg["User"].split(":")[0] == str(os.getuid())
+            and cfg["Entrypoint"] == ["/bin/sh"]
+            and cfg["Cmd"] == ["-ec", ENTRY]
+        ):
+            raise RuntimeError(f"Container {name} does not match this checkout. Left untouched.")
+        _stop_owned(cid)
         return
+
+
+def shutdown(proc: subprocess.Popen, cidfile: Path) -> None:
+    """The attached Docker client can exit before its container."""
     try:
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
+        while True:
+            cid = cidfile.read_text().strip() if cidfile.exists() else ""
+            if re.fullmatch("[0-9a-f]{64}", cid):
+                _stop_owned(cid)
+                proc.communicate(timeout=5)
                 return
-            if cidfile.exists():
-                cid = cidfile.read_text().strip()
-                if re.fullmatch("[0-9a-f]{64}", cid):
-                    subprocess.run(
-                        ["docker", "stop", "--time", "15", cid],
-                        timeout=20,
-                        check=True,
-                        capture_output=True,
-                        env=child_environment_without_camera_secrets(),
-                    )
-                    proc.communicate(timeout=5)
-                    return
+            if proc.poll() is not None and not cid:
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Cannot verify container ID. Run bash scripts/stop.sh")
             time.sleep(0.1)
-        raise RuntimeError("could not verify container ID; inspect docker ps")
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -190,6 +279,11 @@ def execute(
                     status = proc.wait(timeout=5)
                     if pending:
                         print(redact.sanitize(pending.decode(errors="replace")), flush=True)
+                    if status == 125 and clip is None:
+                        raise RuntimeError(
+                            "Docker could not start the viewer (125). For a name conflict, "
+                            "run bash scripts/stop.sh before restarting."
+                        )
                     if status or (clip is None and not guard.ready):
                         raise RuntimeError(
                             f"DeepStream exited (code {status}) before successful operation"
