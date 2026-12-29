@@ -1,6 +1,8 @@
 """Exercise orchestration without invoking NVIDIA, a real Docker daemon, or RTSP."""
 
+import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +26,9 @@ if sys.argv[1]=='ps':
     if os.getenv('WAIT') and not (root/'stopped').exists():
         assert 'id='+cid in sys.argv
         print(cid, 'running')
+    elif os.getenv('AUTO_DEAD') and (root/'stopped').exists() and not (root/'removed').exists():
+        print(cid, 'dead')
+        (root/'removed').touch()
     sys.exit(0)
 if sys.argv[1]=='stop':
     assert os.getsid(0)==os.getpid()
@@ -40,6 +45,15 @@ assert 'SURVEILLANCE_RTSP_PASSWORD' not in os.environ
 assert 'rtsp://' not in str(sys.argv)
 work=pathlib.Path(sys.argv[sys.argv.index('--cidfile')+1]).parent
 (work/'cid').write_text(cid)
+if 'nvvideotestsrc' in sys.argv:
+    assert 'nveglglessink' in sys.argv and 'num-buffers=150' in sys.argv
+    assert sys.argv[sys.argv.index('--network')+1]=='none'
+    assert 'ds-person-display-'+str(os.getuid()) in sys.argv
+    assert not any('/models/' in arg for arg in sys.argv)
+    assert not sys.stdin.buffer.read()
+    if os.getenv("MESA_ERROR"):
+        print('MESA: error: Failed to attach to x11 shm', end='')
+    sys.exit(1 if os.getenv('FAIL') else 0)
 with tarfile.open(fileobj=sys.stdin.buffer, mode='r|') as data:
     app=data.extractfile(data.next()).read().decode()
     infer=data.extractfile(data.next()).read().decode()
@@ -47,6 +61,7 @@ assert 'filter-out-class-ids=1;2' in infer
 assert 'config_tracker_NvDCF_perf.yml' in app
 if 'file:///input.mp4' in app:
     assert sys.argv[sys.argv.index('--network')+1]=='none'
+    assert '--ipc=private' in sys.argv and '__EGL_VENDOR' not in str(sys.argv)
     assert 'rtsp://' not in app
     if os.getenv("NO_TRACKS"):
         sys.exit(0)
@@ -60,6 +75,8 @@ else:
         sys.exit(12)
     print('**PERF: '+6*'20.00 (20.00) ')
     print('**PERF: '+6*'20.00 (20.00) ',flush=True)
+    if os.getenv("MESA_ERROR"):
+        print('MESA: error: Failed to attach to x11 shm')
     if os.getenv('WAIT'):
         (root/'.runtime'/'person.stop').touch()
         for _ in range(100):
@@ -98,6 +115,13 @@ def test_shutdown_targets_only_the_owned_container(fake_docker, monkeypatch):
     assert not (fake_docker / ".runtime/person.stop").exists()
 
 
+def test_live_stop_allows_transient_dead_after_docker_stop(fake_docker, monkeypatch):
+    monkeypatch.setenv("WAIT", "1")
+    monkeypatch.setenv("AUTO_DEAD", "1")
+    assert main(["live"], fake_docker) == 0
+    assert (fake_docker / "removed").exists()
+
+
 @pytest.mark.parametrize("empty", [True, False])
 def test_gpu_test_logic_requires_real_evidence_even_after_exit_zero(fake_docker, monkeypatch, empty):
     if empty:
@@ -119,6 +143,54 @@ def test_container_arguments(tmp_path, monkeypatch):
     assert "dst=/models/labels.txt,readonly" in str(args)
     assert "deepstream-app" in args[-1] and "--tiledtext" in args[-1]
     assert "sha256:" in runtime.IMAGE
+
+
+@pytest.mark.parametrize("probe", [True, False])
+@pytest.mark.parametrize("host_ipc", [True, False])
+def test_display_vendor_and_ipc_selection(tmp_path, monkeypatch, probe, host_ipc):
+    cookie = tmp_path / "cookie"
+    cookie.touch()
+    monkeypatch.setenv("XAUTHORITY", str(cookie))
+    monkeypatch.setenv("DISPLAY", ":12.0")
+    monkeypatch.setattr(Path, "is_socket", lambda path: str(path) == "/tmp/.X11-unix/X12")
+    args = runtime.command({}, tmp_path, None, display_test=probe, host_ipc=host_ipc)
+    assert "XAUTHORITY=/run/xauth" in args and "DISPLAY=:12.0" in args
+    assert args[args.index("--network") + 1] == ("none" if probe else "bridge")
+    assert ("nvvideotestsrc" in args) == probe
+    if host_ipc:
+        assert "--ipc=host" in args and "--ipc=private" not in args
+        assert "__EGL_VENDOR" not in str(args) and "__NV_PRIME" not in str(args)
+    else:
+        assert "--ipc=private" in args and "--ipc=host" not in args
+        assert "__NV_PRIME_RENDER_OFFLOAD=1" in args
+        assert "__EGL_VENDOR_LIBRARY_FILENAMES=/run/nvidia-egl.json" in args
+        mount = next(a for a in args if a.endswith(",dst=/run/nvidia-egl.json,readonly"))
+        vendor = Path(mount.split("src=")[1].split(",")[0])
+        assert json.loads(vendor.read_text())["ICD"]["library_path"] == "libEGL_nvidia.so.0"
+
+
+@pytest.mark.parametrize("options", [[], ["--x11-host-ipc"]])
+def test_display_test_needs_no_credentials_or_models(fake_docker, capsys, options):
+    (fake_docker / ".env").unlink()
+    (fake_docker / "models/peoplenet.onnx").unlink()
+    assert main(["display", *options], fake_docker) == 0
+    out = capsys.readouterr().out
+    assert "color bars" in out and "Six camera streams ready" not in out
+    assert ("shares the host IPC" in out) == bool(options)
+    assert not list((fake_docker / ".runtime").iterdir())
+
+
+@pytest.mark.parametrize("action", ["live", "display"])
+def test_mesa_error_fails_even_when_docker_reports_success(fake_docker, monkeypatch, capsys, action):
+    monkeypatch.setenv("MESA_ERROR", "1")
+    assert main([action], fake_docker) == 1
+    assert "X11 shared memory failed" in capsys.readouterr().err
+
+
+def test_failed_egl_pipeline(fake_docker, monkeypatch, capsys):
+    monkeypatch.setenv("FAIL", "1")
+    assert main(["display"], fake_docker) == 1
+    assert "EGL display test exited" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -184,7 +256,6 @@ def test_name_conflict_does_not_try_to_stop_another_owner(fake_docker, monkeypat
     "mode", ["running", "exited", "wrong-root", "wrong-image", "wrong-name", "gone"]
 )
 def test_explicit_stop_after_lost_launcher(project, monkeypatch, mode):
-    import json
     import os
     from subprocess import CompletedProcess
 
@@ -254,6 +325,45 @@ def test_unconfirmed_stop_fails_without_force_removal(monkeypatch):
     with pytest.raises(RuntimeError, match="still running"):
         runtime._stop_owned("b" * 64)
     assert calls == ["stop", "stop"]
+
+
+@pytest.mark.parametrize("mode", ["auto", "retry", "stuck", "removing", "restarted"])
+def test_stop_rechecks_dead_before_removal(monkeypatch, mode):
+    cid = "c" * 64
+    clock = 0.0
+    calls = []
+
+    def advance(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def state(current_id):
+        assert current_id == cid
+        if mode == "auto" and clock >= 0.5:
+            return None if clock >= 1.0 else "removing"
+        if mode == "removing":
+            return "removing"
+        if mode == "restarted" and clock >= 0.5:
+            return "running"
+        return None if mode == "retry" and len(calls) == 2 else "dead"
+
+    def docker(*args, **kwargs):
+        assert args == ("rm", cid)
+        calls.append(clock)
+        return SimpleNamespace(returncode=1, stderr="device or resource busy")
+
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(runtime.time, "sleep", advance)
+    monkeypatch.setattr(runtime, "_state", state)
+    monkeypatch.setattr(runtime, "_docker", docker)
+    errors = {"stuck": "still dead.*busy", "removing": "still removing", "restarted": "still running"}
+    if mode in errors:
+        with pytest.raises(RuntimeError, match=errors[mode]):
+            runtime._stop_owned(cid)
+    else:
+        runtime._stop_owned(cid)
+    assert calls == ([0.75, 2.25] if mode in ("retry", "stuck") else [])
+    assert clock <= 5
 
 
 def test_interrupt_status_after_auto_removal_is_success(monkeypatch):

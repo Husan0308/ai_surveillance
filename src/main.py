@@ -70,7 +70,14 @@ def main(argv=None, root=ROOT) -> int:
     modes = parser.add_subparsers(dest="action", required=True)
     modes.add_parser("check", help="validate cameras and assets offline")
     modes.add_parser("image", help="print the pinned Docker image")
-    modes.add_parser("live", help="open the six configured RTSP channels")
+    live = modes.add_parser("live", help="open the six configured RTSP channels")
+    display = modes.add_parser("display", help="show a synthetic EGL test pattern without cameras")
+    for mode in (live, display):
+        mode.add_argument(
+            "--x11-host-ipc",
+            action="store_true",
+            help="allow automatic EGL selection and share host IPC for X11 compatibility",
+        )
     modes.add_parser("stop", help="request graceful live shutdown")
     modes.add_parser("smoke", help="run a GPU test without cameras").add_argument("clip", type=Path)
     args = parser.parse_args(argv)
@@ -83,22 +90,28 @@ def main(argv=None, root=ROOT) -> int:
         if args.action == "stop":
             request_stop(runtime)
             return 0
-        env = settings(root)
+        display_test = args.action == "display"
+        cameras = None
         clip = None
-        if args.action == "smoke":
-            clip = args.clip.resolve(strict=True)
-            if clip.suffix.lower() != ".mp4" or not clip.is_file() or not clip.stat().st_size:
-                raise ValueError("expected a nonempty local MP4")
-            cameras = None
+        if display_test:
+            assets, data = {}, b""
+            print("Look for a color bar window for about five seconds.", flush=True)
         else:
-            cameras = sources(root, env, redact)
-        app = application(root, cameras)
-        infer, assets = detector(root, env)
-        if "/models/peoplenet.engine" not in assets:
-            print("ONNX only: nvinfer will build a temporary FP16 engine on each run.")
-        if args.action == "check":
-            print("Configuration and model files OK. No GPU or RTSP access attempted.")
-            return 0
+            env = settings(root)
+            if args.action == "smoke":
+                clip = args.clip.resolve(strict=True)
+                if clip.suffix.lower() != ".mp4" or not clip.is_file() or not clip.stat().st_size:
+                    raise ValueError("expected a nonempty local MP4")
+            else:
+                cameras = sources(root, env, redact)
+            app = application(root, cameras)
+            infer, assets = detector(root, env)
+            if "/models/peoplenet.engine" not in assets:
+                print("ONNX only: nvinfer will build a temporary FP16 engine on each run.")
+            if args.action == "check":
+                print("Configuration and model files OK. No GPU or RTSP access attempted.")
+                return 0
+            data = payload(app, infer)
 
         interrupted = False
 
@@ -116,7 +129,8 @@ def main(argv=None, root=ROOT) -> int:
             stop = None
             if cameras:
                 stop = stack.enter_context(ownership(runtime))
-            preflight(cameras[0].endpoint if cameras else None)
+            if not display_test:
+                preflight(cameras[0].endpoint if cameras else None)
             work = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=runtime)))
             if clip:
                 (work / "tracks").mkdir(mode=0o700)
@@ -126,7 +140,18 @@ def main(argv=None, root=ROOT) -> int:
 
             if stopping():
                 return 130
-            execute(assets, work, clip, payload(app, infer), redact, stopping)
+            execute(
+                assets,
+                work,
+                clip,
+                data,
+                redact,
+                stopping,
+                display_test=display_test,
+                host_ipc=getattr(args, "x11_host_ipc", False),
+            )
+            if display_test:
+                print("Display test finished. Only start live viewing if the color bars were visible.")
             if clip:
                 verify_tracks(work / "tracks")
                 print("GPU smoke passed: six sources with repeated Person IDs and valid boxes.")

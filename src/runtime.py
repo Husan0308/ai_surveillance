@@ -75,8 +75,19 @@ def display_args() -> list[str]:
     ]
 
 
-def command(assets: dict[str, Path], work: Path, clip: Path | None) -> list[str]:
-    network = "none" if clip else "bridge"
+def command(
+    assets: dict[str, Path],
+    work: Path,
+    clip: Path | None,
+    *,
+    display_test: bool = False,
+    host_ipc: bool = False,
+) -> list[str]:
+    if display_test and (assets or clip):
+        raise ValueError("display test takes no model or video input")
+    if clip and host_ipc:
+        raise ValueError("offline smoke test requires private IPC")
+    mode = "display" if display_test else "test" if clip else "live"
     args = [
         "docker",
         "run",
@@ -87,10 +98,11 @@ def command(assets: dict[str, Path], work: Path, clip: Path | None) -> list[str]
         "--cidfile",
         str(work / "cid"),
         "--network",
-        network,
+        "bridge" if mode == "live" else "none",
+        "--ipc=host" if host_ipc else "--ipc=private",
         "--log-driver=none",
         "--name",
-        f"ds-person-{'test' if clip else 'live'}-{os.getuid()}",
+        f"ds-person-{mode}-{os.getuid()}",
         "--gpus",
         "device=0",
         "--user",
@@ -119,6 +131,39 @@ def command(assets: dict[str, Path], work: Path, clip: Path | None) -> list[str]
         args.extend(bind(work / "tracks", "/tracks", writable=True))
     else:
         args.extend(display_args())
+        if not host_ipc:
+            # Use NVIDIA EGL even on PRIME desktops. A Mesa software fallback
+            # may try to attach a SysV segment that the host X server cannot see.
+            vendor = Path(__file__).resolve().parents[1] / "config/nvidia-egl.json"
+            args.extend(bind(vendor, "/run/nvidia-egl.json"))
+            args.extend(
+                [
+                    "-e",
+                    "__EGL_VENDOR_LIBRARY_FILENAMES=/run/nvidia-egl.json",
+                    "-e",
+                    "__NV_PRIME_RENDER_OFFLOAD=1",
+                    "-e",
+                    "__GLX_VENDOR_LIBRARY_NAME=nvidia",
+                ]
+            )
+    if display_test:
+        return [
+            *args,
+            "--entrypoint",
+            "gst-launch-1.0",
+            IMAGE,
+            "-q",
+            "-e",
+            "nvvideotestsrc",
+            "num-buffers=150",
+            "!",
+            "video/x-raw(memory:NVMM),width=1280,height=720,framerate=30/1",
+            "!",
+            "queue",
+            "!",
+            "nveglglessink",
+            "sync=true",
+        ]
     return [*args, "--entrypoint", "/bin/sh", IMAGE, "-ec", ENTRY]
 
 
@@ -165,15 +210,33 @@ def _stop_owned(cid: str) -> None:
         state = _state(cid)
         if result.returncode not in (130, -signal.SIGINT) or attempt:
             break
+    # Docker --rm can still be finishing after stop returns. Give it a head
+    # start, then retry normal removal only for a confirmed, inactive ID.
+    deadline = time.monotonic() + 5
+    next_remove = time.monotonic() + 0.75
+    retries = 2
+    detail = ""
+    while state in ("created", "exited", "dead", "removing") and time.monotonic() < deadline:
+        if state != "removing" and retries and time.monotonic() >= next_remove:
+            retries -= 1
+            try:
+                result = _docker("rm", cid)
+                if result.returncode:
+                    error = result.stderr.lower()
+                    if "busy" in error:
+                        detail = " Docker reported a busy resource."
+                    elif "permission denied" in error:
+                        detail = " Docker reported permission denied."
+            except subprocess.TimeoutExpired:
+                detail = " Docker rm timed out."
+            next_remove = time.monotonic() + 1.5
+        else:
+            time.sleep(0.25)
+        state = _state(cid)
     if state in ("created", "exited", "dead"):
-        # --rm may finish concurrently. Never force-remove a running container.
-        _docker("rm", cid)
-        state = _state(cid)
-    for _ in range(10):
-        if state != "removing":
-            break
-        time.sleep(0.2)
-        state = _state(cid)
+        raise RuntimeError(
+            f"Container {cid[:12]} still {state}.{detail} For diagnostics run docker container rm {cid}"
+        )
     if state is not None:
         raise RuntimeError(f"Container {cid[:12]} still {state}. Run bash scripts/stop.sh again.")
 
@@ -246,8 +309,14 @@ def execute(
     data: bytes,
     redact: CredentialRedactor,
     stopping: Callable[[], bool],
+    *,
+    display_test: bool = False,
+    host_ipc: bool = False,
 ) -> None:
-    args = command(assets, work, clip)
+    args = command(assets, work, clip, display_test=display_test, host_ipc=host_ipc)
+    live = clip is None and not display_test
+    if host_ipc:
+        print("X11 compatibility mode shares the host IPC namespace for this run.", flush=True)
     # The archive is small and private. No pipes to block on before the reader starts.
     with os.fdopen(os.memfd_create("ds-config"), "w+b") as config:
         config.write(data)
@@ -268,35 +337,47 @@ def execute(
             poll.register(proc.stdout, selectors.EVENT_READ)
             while not stopping():
                 now = time.monotonic()
-                if clip is None:
+                if live:
                     guard.check(now)
+                elif display_test and now - start > 30:
+                    raise RuntimeError("EGL display test timed out")
                 elif now - start > 300:
                     raise RuntimeError("GPU smoke test timed out")
                 if not poll.select(0.25):
                     continue
                 chunk = os.read(proc.stdout.fileno(), 65536)
+                *lines, pending = (pending + chunk).split(b"\n")
+                if len(pending) > 1_048_576:
+                    raise RuntimeError("oversized DeepStream log line")
+                if not chunk and pending:
+                    lines.append(pending)
+                for raw in lines:
+                    line = raw.decode(errors="replace")
+                    print(redact.sanitize(line), flush=True)
+                    if clip is None and "Failed to attach to x11 shm" in line:
+                        raise RuntimeError(
+                            "X11 shared memory failed. Check the display before restarting."
+                        )
+                    if live:
+                        guard.feed(line, time.monotonic())
                 if not chunk:
                     status = proc.wait(timeout=5)
-                    if pending:
-                        print(redact.sanitize(pending.decode(errors="replace")), flush=True)
-                    if status == 125 and clip is None:
+                    if display_test:
+                        if status:
+                            raise RuntimeError(f"EGL display test exited with code {status}")
+                        return
+                    if status == 125 and live:
                         raise RuntimeError(
                             "Docker could not start the viewer (125). For a name conflict, "
                             "run bash scripts/stop.sh before restarting."
                         )
-                    if status or (clip is None and not guard.ready):
+                    if status or (live and not guard.ready):
                         raise RuntimeError(
                             f"DeepStream exited (code {status}) before successful operation"
                         )
                     return
-                *lines, pending = (pending + chunk).split(b"\n")
-                if len(pending) > 1_048_576:
-                    raise RuntimeError("oversized DeepStream log line")
-                for raw in lines:
-                    line = raw.decode(errors="replace")
-                    print(redact.sanitize(line), flush=True)
-                    if clip is None:
-                        guard.feed(line, time.monotonic())
+        if display_test:
+            raise RuntimeError("EGL display test interrupted")
         if clip is not None:
             raise RuntimeError("GPU smoke test interrupted")
     finally:

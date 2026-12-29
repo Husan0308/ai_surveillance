@@ -119,6 +119,9 @@ The mux uses 1920 × 1080 frames, with 640 × 360 display tiles.
 # This does not load TensorRT or contact a camera.
 .venv/bin/python -m src.main check
 
+# Display test without NVR access. Look for about five seconds of color bars.
+.venv/bin/python -m src.main display
+
 # GPU test with a short local H.264 MP4 showing a moving person.
 .venv/bin/python -m src.main smoke /path/to/person.mp4
 
@@ -133,14 +136,41 @@ Allow the stop command to finish. It waits for the live launcher lock and
 checks for a leftover container, even when the launcher has already exited.
 Recovery verifies the pinned image, user, entrypoint, command, automatic
 removal setting and local model mount before using the container's full ID.
-A different container with the same name is left alone.
+A different container with the same name is left alone. Shutdown waits for
+Docker's automatic cleanup and retries normal removal for a stopped container.
+If the container stays dead, the error includes the exact ID for a manual
+`docker container rm` diagnostic. Avoid force removal and system-wide pruning.
+
+### Black window or X11 shared memory error
+
+The default display uses NVIDIA EGL with private IPC. The `display` command
+runs `nvvideotestsrc` and `nveglglessink` in the same image with networking
+disabled, without loading models or reading camera settings. Check that you
+can see the bars even if the command exits successfully.
+
+If the default test fails on a mixed-GPU desktop, this optional X11 mode
+allows automatic EGL vendor selection and **shares the host IPC namespace**
+with the container for one run. This reduces isolation. Use it only on a
+trusted workstation with the pinned image. Try the display test first.
+
+```bash
+.venv/bin/python -m src.main display --x11-host-ipc
+```
+
+Only if the bars are visible in this mode, use `bash scripts/start.sh --x11-host-ipc`.
+If both tests fail, check `echo "$DISPLAY $XDG_SESSION_TYPE"` and
+`xrandr --listproviders` from the local desktop. Keep the Xauthority cookie private.
+
+### Verify detection and tracking
 
 The GPU test replays the same clip as six inputs with container networking
 disabled. It checks the native tracker output for a valid Person bounding box
 and the same ID in at least three distinct frames **on each stream**. Temporary
 KITTI files are removed when the test exits. This tests the model and tracker
 on the clip. Live RTSP behavior, display and accuracy still need a workstation
-check.
+check. On each live tile, watch a person walking through the scene. Look for
+a box around the person and a track ID that stays with them across frames.
+Compare IDs within one camera while the person stays in view.
 
 Live startup waits for two consecutive FPS reports at or above 5 FPS per
 camera. The startup limit is 120 seconds with an engine or 300 seconds for
