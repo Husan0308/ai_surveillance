@@ -1,60 +1,8 @@
+# Camera order is also the row-major order of the native 3 x 2 display.
 cameras:
-  - id: CAM-01
-    decoder_low_latency_mode: true
-    name: Dev Room 2
-    room: Devs
-    enabled: true
-    uri: rtsp://192.168.1.210:554/Streaming/Channels/101
-    latency_ms: 20
-  - id: CAM-02
-    decoder_low_latency_mode: true
-    name: Entrance 2
-    room: Entrance
-    enabled: true
-    uri: rtsp://192.168.1.210:554/Streaming/Channels/201
-    latency_ms: 20
-  - id: CAM-03
-    decoder_low_latency_mode: true
-    name: Main Room 1
-    room: Main Rooms
-    enabled: true
-    uri: rtsp://192.168.1.210:554/Streaming/Channels/301
-    latency_ms: 20
-  - id: CAM-04
-    decoder_low_latency_mode: true
-    decoder_extra_surfaces: 8
-    name: Dev Room 1
-    room: Devs
-    enabled: true
-    uri: rtsp://192.168.1.210:554/Streaming/Channels/601
-    latency_ms: 80
-  - id: CAM-05
-    decoder_low_latency_mode: true
-    name: Entrance 1
-    room: Entrance
-    enabled: true
-    uri: rtsp://192.168.1.210:554/Streaming/Channels/501
-    latency_ms: 80
-  - id: CAM-06
-    decoder_low_latency_mode: true
-    name: Main Room 2
-    room: Main Rooms
-    enabled: true
-    uri: rtsp://192.168.1.210:554/Streaming/Channels/401
-    latency_ms: 80
-
-deepstream:
-  gpu_id: 0
-  cudadec_memtype: 0
-  rtsp_transport: tcp
-  # Fallback only; production cameras carry their proven per-camera latency.
-  latency_ms: 150
-  drop_on_latency: true
-  decoder_extra_surfaces: 4
-  udp_buffer_size: 1048576
-  postdecode_queue_buffers: 1
-  capture_timeout_ms: 1200
-  startup_grace_sec: 12.0
-  reconnect_delay_sec: 2.0
-  reconnect_delay_max_sec: 10.0
-  startup_stagger_sec: 0.50
+  - {id: CAM-01, channel: 101, latency_ms: 20}
+  - {id: CAM-02, channel: 201, latency_ms: 20}
+  - {id: CAM-03, channel: 301, latency_ms: 20}
+  - {id: CAM-04, channel: 601, latency_ms: 80, decoder_extra_surfaces: 8}
+  - {id: CAM-05, channel: 501, latency_ms: 80}
+  - {id: CAM-06, channel: 401, latency_ms: 80}

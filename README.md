@@ -1,53 +1,103 @@
-# AI Surveillance — Six-Camera Person Detection
+# Six-camera person tracking
 
-The daily application uses one DeepStream 9.1 pipeline for six RTSP cameras,
-PeopleNet person detection, NVIDIA hardware decoding, and per-camera NvDCF
-tracking. The Qt application displays the same pipeline in a 3×2 Camera Wall
-with per-camera fullscreen views.
+One NVIDIA DeepStream 9.1 container runs the stock `deepstream-app` on GPU 0.
+The live view shows six feeds in a 3 × 2 grid. PeopleNet 2.6.3 (FP16, batch 6)
+keeps only class 0. NvDCF tracks each camera independently. IDs can reset
+after a reconnect or restart.
 
-## Daily operation
-
-Start the existing foreground launcher from the desktop session:
-
-```bash
-bash scripts/six_camera_live/monitor.sh start
+```text
+6 RTSP/TCP sources → NVIDIA decode → nvstreammux → nvinfer → nvtracker → tiled OSD → EGL
 ```
 
-Stop it from another terminal as the same user:
+There is no web server, Qt application, video recorder, identity matching,
+or second camera reader. The former custom viewer and its CAM-02 floor and
+CAM-03 sofa suppression rules have been removed. Check those scenes for
+false positives after switching.
+
+## Workstation setup
+
+Use Linux x86-64, Python 3.11+ with venv, Docker with NVIDIA Container Toolkit,
+a DeepStream 9.1 compatible NVIDIA driver, and the `ss` utility. Live display
+needs a local NVIDIA EGL/X11 session with a readable Xauthority cookie.
+The offline GPU test works without a display.
+
+1. Stop the old viewer before switching the workstation checkout. Leave
+   the local `.runtime/` assets and `.env` in place.
+2. From the project root, run the following commands. Setup installs the two
+   Python dependencies and pulls the pinned NVIDIA image.
+   ```bash
+   bash scripts/setup.sh
+   test -f .env || install -m 600 .env.example .env
+   chmod 600 .env
+   ```
+3. Set `NVR_ENDPOINT` in `.env` to the recorder IPv4 address and optional
+   port, for example `192.0.2.5:554`. The port defaults to 554. Set
+   `SURVEILLANCE_RTSP_USERNAME` and `SURVEILLANCE_RTSP_PASSWORD` to the
+   read-only camera credentials. Per-camera credentials in `.env.example`
+   override the shared values. Environment variables take precedence.
+   Keep credentials and the private recorder address out of Git.
+
+The order in [config/cameras.yaml](config/cameras.yaml) maps CAM-01 through
+CAM-06 to channels **101, 201, 301, 601, 501, 401**. TCP, low-latency decoding,
+and reconnect settings are applied to all six sources.
+
+## Model inputs
+
+- **Existing workstation**. If `models/peoplenet.onnx` is absent, the launcher
+  recognizes the existing `.runtime/cam-all-live-fontfix-20261026-r1/infer_config.txt`
+  and resolves its files beneath `.runtime/six-source-recorded-validation-20261024-r1/`.
+  It preserves the local detector tuning and checks the original batch-6
+  engine digest. The previous viewer binary is unnecessary.
+- **Fresh checkout**. Place a trusted PeopleNet 2.6.3 ResNet34 ONNX export
+  supporting batch 6 in `models/peoplenet.onnx`. The included
+  [PeopleNet profile](config/peoplenet.txt) expects RGB input at 960 × 544
+  with Person, Bag, Face labels. Its starting thresholds may differ from
+  the workstation tuning. With ONNX alone, TensorRT builds a temporary engine
+  at startup. The model mounts are read-only, so cache serialization warnings
+  may appear. To reuse a trusted compatible FP16 engine, put it at
+  `models/peoplenet.engine` and set `PEOPLENET_ENGINE_SHA256` to its expected
+  SHA-256. Never commit weights, engines, or camera footage.
+
+The [application config](config/deepstream.ini) references the NvDCF performance
+profile shipped inside the pinned image. The tracker operates at 960 × 544.
+The mux uses 1920 × 1080 frames, with 640 × 360 display tiles.
+
+## Validate and run
 
 ```bash
-bash scripts/six_camera_live/monitor.sh stop
+# Validate local settings, file layout, class filter and any engine pin.
+# This does not load TensorRT or contact a camera.
+.venv/bin/python -m src.main check
+
+# GPU test with a short local H.264 MP4 showing a moving person.
+.venv/bin/python -m src.main smoke /path/to/person.mp4
+
+# Live view in the foreground. Stop with Ctrl+C or from another terminal.
+bash scripts/start.sh
+bash scripts/stop.sh
 ```
 
-The fixed camera mapping is CAM-01→101, CAM-02→201, CAM-03→301,
-CAM-04→601, CAM-05→501, and CAM-06→401. Credentials are resolved from the
-existing protected local configuration and are not stored in this repository.
+The GPU test replays the same clip as six inputs with container networking
+disabled. It checks the native tracker output for a valid Person bounding box
+and the same ID in at least three distinct frames **on each stream**. Temporary
+KITTI files are removed when the test exits. This tests the model and tracker
+on the clip. Live RTSP behavior, display and accuracy still need a workstation
+check.
 
-Daily operation has no 13-hour timeout. The launcher owns one DeepStream
-container, checks source freshness and resource ownership, and performs bounded
-shutdown and exact-container cleanup. It does not record video or restart
-automatically. Follow [six-camera daily operation](docs/six_camera_daily_operation.md)
-for the runtime inputs and shutdown contract.
+Live startup waits for two consecutive FPS reports at or above 5 FPS per
+camera. The startup limit is 120 seconds with an engine or 300 seconds for
+an ONNX build. Once ready, a low reading or 15 seconds without a valid report
+stops the pipeline. FPS only indicates stream progress. If EGL initialization
+fails, check the NVIDIA display session and Xauthority, then use the GPU test
+to isolate detection and tracking. Do not disable X11 access control.
 
-## Detection and tracking
+## CPU tests
 
-The selected live configuration runs PeopleNet and filters output to the
-Person class, followed by NVIDIA NvDCF. Boxes and camera-local track IDs come
-from the native DeepStream path. Track IDs are not cross-camera identities.
-Mosaic IPC v4 does not prove exact source-frame-to-tile identity; Qt freshness
-and native per-source progress are separate evidence.
+Run these on Linux with Python 3.11+ from the project root. All camera data,
+model fixtures, and Docker responses used by these tests are synthetic.
 
-## Supported application and validation
-
-`scripts/six_camera_live/monitor.sh` is the only supported daily application
-entry point. `scripts/six_camera_live/validate_18m.py` and
-`scripts/six_camera_live/soak_13h.sh` are isolated validation tools; they are
-not part of normal startup. They retain their independent duration, telemetry,
-resource, and cleanup contracts.
-
-Legacy YOLO, MV3DT, ReID, identity, mapping, calibration, and duplicate camera
-processing entry points have been decommissioned from the active source tree.
-Historical reports, private review data, protected configuration, model files,
-and `.runtime` evidence are preserved separately and are not supported launch
-paths. See [`docs/cleanup_audit_20261110.md`](docs/cleanup_audit_20261110.md)
-for the retained dependency boundary and rollback record.
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt pytest
+.venv/bin/python -m pytest -q tests
+```
